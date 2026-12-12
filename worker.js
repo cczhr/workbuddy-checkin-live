@@ -37,17 +37,31 @@ var Trae = (() => {
   // chat 的错误一律 HTTP 200 + text/event-stream，判定只能读 SSE 帧里的 code。
   const CHAT_API = "https://trae-api-cn.mchost.guru";
   const CHAT_PATH = "/api/agent/v3/llm_utils_chat";
-  // 探活模型必须是 roster 里真实存在、且该账号套餐能用的：实测 glm-5.2 最便宜且稳定可用。
+  // 探活模型必须是 roster 里真实存在、且该账号套餐能用的：实测 glm-5.2 在
+  // solo_work_lite / solo_work_remote 两个 function 上都能出字（2026-12-13 复测）。
   const PROBE_MODEL = "glm-5.2";
-  // SSE 帧 code 语义（对齐 dsh-connect-trae 的 CODE_VERDICTS）：
+  // 探活 function 的第一顺位。solo_work_lite 在实测里对 glm 系列可用，但它对
+  // deepseek 系列回 4001（该 function 的 roster 里没有），所以探活失败时必须
+  // 换到 solo_work_remote 再试一次 —— 否则一个「模型不在该 function 名单里」
+  // 会被误读成「账号不可用」，进而退回签到状态判定，把限流彻底漏掉。
+  const PROBE_FUNCTIONS = ["solo_work_lite", "solo_work_remote"];
+  // SSE 帧 code 语义（对齐 dsh-connect-trae 的 CODE_VERDICTS / TRAE_ERROR_HINTS）：
   //   1005 → 套餐不覆盖该模型（gated，与账号状态无关）
+  //   2001 → 上游 function 配置缺失（瞬时，等它自己恢复；不是账号问题）
+  //   3004 → 共享队列限流（与 4011 同一条件，但来自 queue 而不是 SOLO 路由）
   //   4001 → 该 function 的 roster 里没有这个 config_name（模型名错，重试无意义）
   //   4008 → 账号配额耗尽
-  //   4011 → Trae 限流（issue #33 定性）
-  const CHAT_RATE_CODES = [4011];
+  //   4011 → Trae 限流（issue #33 定性：上游原文就是 exceeded the rate limit）
+  //   4017 → 风控临时限制
+  //   4023 → 模型名不存在
+  // 3004 必须登记：它出现在 request_wait_in_queue / progress_notice 之后的 error 事件里，
+  // 只取「第一个 code」或只认 4011 都会漏掉它 —— 这正是「明明被限流却不显示」的一半原因。
+  const CHAT_RATE_CODES = [4011, 3004];
   const CHAT_GATED_CODES = [1005];
-  const CHAT_UNSUPPORTED_CODES = [4001];
+  const CHAT_UNSUPPORTED_CODES = [4001, 4023];
   const CHAT_EXHAUST_CODES = [4008];
+  const CHAT_TRANSIENT_CODES = [2001];
+  const CHAT_RISK_CODES = [4017];
   const CHAT_VERSION_CODE = "20260716";
   const BAN_MARKERS = [
     "\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A",
@@ -553,11 +567,13 @@ var Trae = (() => {
     return (traeShown(j) + " " + String(text || "")).toLowerCase();
   }
   __name(traeVerdict, "traeVerdict");
-  // 从 SSE 文本里取出第一个带 code 的帧。chat 网关永远 200 + event-stream，
+  // 从 SSE 文本里取出所有带 code 的帧。chat 网关永远 200 + event-stream，
   // 只看 HTTP 状态码会把「被限流」和「正常出字」判成同一个结果。
-  function sseFirstCode(text) {
+  // 必须收全部而不是只收第一个：3004 出现在 request_wait_in_queue /
+  // progress_notice 之后的 error 事件里，只取首帧会把它漏掉。
+  function sseCodes(text) {
     const s = String(text || "");
-    let first = null;
+    const out = [];
     for (const line of s.split(/\r?\n/)) {
       const t = line.trim();
       if (!t.startsWith("data:")) continue;
@@ -572,21 +588,29 @@ var Trae = (() => {
       if (!j || typeof j !== "object") continue;
       const code = Number(j.code);
       if (Number.isFinite(code) && code !== 0) {
-        if (!first) first = { code, message: String(j.message || ""), extra: j.extra ?? null };
+        out.push({ code, message: String(j.message || ""), extra: j.extra ?? null });
       }
     }
-    return first;
+    return out;
+  }
+  __name(sseCodes, "sseCodes");
+  __name2(sseCodes, "sseCodes");
+  // 兼容旧调用：只取第一个
+  function sseFirstCode(text) {
+    const all = sseCodes(text);
+    return all.length ? all[0] : null;
   }
   __name(sseFirstCode, "sseFirstCode");
   __name2(sseFirstCode, "sseFirstCode");
   // 真实的 chat 探活：返回 { kind, code, message, bytes }，kind 取值见下方分支。
   // 一次只花 1 个最小请求；不做多模型轮询，避免把探活变成额外配额消耗。
-  async function chatProbe(token, acct) {
+  // 单个 function 打一发探活，返回这一发的判定 + 全部 code（诊断用）。
+  async function chatProbeOnce(token, acct, fnName) {
     const body = JSON.stringify({
       messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
       model: PROBE_MODEL,
       config_name: PROBE_MODEL,
-      function: "solo_work_lite",
+      function: fnName,
       stream: true,
       session_id: crypto.randomUUID()
     });
@@ -595,26 +619,75 @@ var Trae = (() => {
       body,
       timeout: 25e3
     });
-    const hit = sseFirstCode(res.text);
-    const bytes = String(res.text || "").length;
-    if (res.status === 429) return { kind: "rate", code: 429, message: "", bytes };
+    const text = String(res.text || "");
+    const bytes = text.length;
+    const hits = sseCodes(text);
+    const codes = hits.map((x) => x.code);
+    const hit = hits.length ? hits[0] : null;
+    const firstMsg = (hits.find((x) => x.message) || {}).message || "";
+    const pack = { fn: fnName, codes, bytes, status: res.status };
+    if (res.status === 429) return Object.assign(pack, { kind: "rate", code: 429, message: firstMsg });
     if (res.status === 401 || res.status === 403) {
-      return { kind: "token_dead", code: res.status, message: traeShown(res.json) || "", bytes };
+      return Object.assign(pack, { kind: "token_dead", code: res.status, message: traeShown(res.json) || firstMsg });
     }
-    if (hit) {
-      const code = hit.code;
-      const message = hit.message || "";
-      if (CHAT_RATE_CODES.indexOf(code) >= 0) return { kind: "rate", code, message, bytes };
-      if (CHAT_EXHAUST_CODES.indexOf(code) >= 0) return { kind: "exhausted", code, message, bytes };
-      if (CHAT_GATED_CODES.indexOf(code) >= 0) return { kind: "gated", code, message, bytes };
-      if (CHAT_UNSUPPORTED_CODES.indexOf(code) >= 0) return { kind: "unsupported", code, message, bytes };
-      return { kind: "unknown", code, message, bytes };
+    // 一帧里可能有多个 code（队列提示 + 最终 error）。按「严重度优先」而不是「出现顺序」
+    // 判：先看有没有限流/配额，再看风控/瞬时/名单类，最后才回 unknown。
+    // 只按顺序取第一个是之前漏掉 3004 的直接原因。
+    const has = (arr) => arr.some((c) => codes.indexOf(c) >= 0);
+    const pick = (arr) => hits.find((x) => arr.indexOf(x.code) >= 0) || null;
+    if (has(CHAT_RATE_CODES)) {
+      const h = pick(CHAT_RATE_CODES);
+      return Object.assign(pack, { kind: "rate", code: h.code, message: h.message || firstMsg });
     }
+    if (has(CHAT_EXHAUST_CODES)) {
+      const h = pick(CHAT_EXHAUST_CODES);
+      return Object.assign(pack, { kind: "exhausted", code: h.code, message: h.message || firstMsg });
+    }
+    if (has(CHAT_RISK_CODES)) {
+      const h = pick(CHAT_RISK_CODES);
+      return Object.assign(pack, { kind: "restricted", code: h.code, message: h.message || firstMsg });
+    }
+    if (has(CHAT_TRANSIENT_CODES)) {
+      const h = pick(CHAT_TRANSIENT_CODES);
+      return Object.assign(pack, { kind: "transient", code: h.code, message: h.message || firstMsg });
+    }
+    if (has(CHAT_GATED_CODES)) {
+      const h = pick(CHAT_GATED_CODES);
+      return Object.assign(pack, { kind: "gated", code: h.code, message: h.message || firstMsg });
+    }
+    if (has(CHAT_UNSUPPORTED_CODES)) {
+      const h = pick(CHAT_UNSUPPORTED_CODES);
+      return Object.assign(pack, { kind: "unsupported", code: h.code, message: h.message || firstMsg });
+    }
+    if (hit) return Object.assign(pack, { kind: "unknown", code: hit.code, message: hit.message || firstMsg });
     // 没有任何错误帧、且有正文字节 → 真的能出字
-    if (bytes > 0 && /event:(metadata|output|timing_cost|done)/.test(String(res.text || ""))) {
-      return { kind: "ok", code: 0, message: "", bytes };
+    // SSE 规范里 "event:" 后的空格是可选的，上游两种写法都出现过，别写死。
+    if (bytes > 0 && /event:\s*(metadata|output|timing_cost|done)/.test(text)) {
+      return Object.assign(pack, { kind: "ok", code: 0, message: "" });
     }
-    return { kind: "unknown", code: 0, message: "", bytes };
+    return Object.assign(pack, { kind: "unknown", code: 0, message: "" });
+  }
+  __name(chatProbeOnce, "chatProbeOnce");
+  __name2(chatProbeOnce, "chatProbeOnce");
+  // 探活：逐个 function 试，谁先给出「确定结论」就用谁。
+  // 名单类结果（gated/unsupported/transient）说的是「这个 function × 这个模型」而不是账号，
+  // 所以换下一个 function 重试；rate/exhausted/restricted/token_dead/ok 是账号级事实，立即定案。
+  async function chatProbe(token, acct) {
+    const tries = [];
+    let last = null;
+    for (const fnName of PROBE_FUNCTIONS) {
+      let r;
+      try {
+        r = await chatProbeOnce(token, acct, fnName);
+      } catch (e) {
+        r = { fn: fnName, kind: "unknown", code: 0, message: String((e && e.message) || e).slice(0, 160), codes: [], bytes: 0, status: 0 };
+      }
+      tries.push({ fn: r.fn, kind: r.kind, code: r.code, codes: r.codes, status: r.status, bytes: r.bytes });
+      last = r;
+      const accountLevel = r.kind === "rate" || r.kind === "exhausted" || r.kind === "restricted" || r.kind === "token_dead" || r.kind === "ok";
+      if (accountLevel) return Object.assign({}, r, { tries });
+    }
+    return Object.assign({}, last || { kind: "unknown", code: 0, message: "", codes: [], bytes: 0 }, { tries });
   }
   __name(chatProbe, "chatProbe");
   __name2(chatProbe, "chatProbe");
@@ -668,13 +741,17 @@ var Trae = (() => {
       code: code || 0,
       msg: String(msg || "").slice(0, 200),
       resetAt: resetAt || parseResetAt(msg) || 0,
-      credits
+      credits,
+      probe: probe.tries || [{ fn: probe.fn, kind: probe.kind, code: probe.code, codes: probe.codes }]
     });
     if (probe.kind === "rate") {
       return mark("rate", probe.code || CODE_RATE, probe.message || "\u4E0A\u6E38\u9650\u6D41\uFF08chat \u63A2\u6D3B\u547D\u4E2D\uFF09");
     }
     if (probe.kind === "exhausted") {
       return mark("exhausted", probe.code, probe.message || "\u79EF\u5206\u5DF2\u7528\u5C3D");
+    }
+    if (probe.kind === "restricted") {
+      return mark("restricted", probe.code, probe.message || "\u98CE\u63A7\u4E34\u65F6\u9650\u5236");
     }
     if (probe.kind === "token_dead") {
       return mark("token_dead", probe.code, probe.message || "\u4EE4\u724C\u5931\u6548");
@@ -723,8 +800,8 @@ var Trae = (() => {
     }
     // chat 探活能出字 = 真的可用；此时若被 gated/unsupported 挡住只是探活模型的问题，
     // 在 msg 里说清楚，state 仍然是 ok。
-    const note = probe.kind === "ok" ? "" : "\u63A2\u6D3B\u6A21\u578B " + PROBE_MODEL + " \u4E0D\u53EF\u7528\uFF08" + probe.kind + " " + (probe.code || "") + "\uFF09\uFF0C\u5DF2\u6539\u7528\u7B7E\u5230\u72B6\u6001\u5224\u5B9A";
-    return { state: "ok", code: 0, msg: note, resetAt: 0, credits: left };
+    const note = probe.kind === "ok" ? "" : "\u63A2\u6D3B\u6A21\u578B " + PROBE_MODEL + " \u5728 " + PROBE_FUNCTIONS.join("/") + " \u4E0A\u90FD\u4E0D\u53EF\u7528\uFF08" + probe.kind + " " + (probe.code || "") + "\uFF09\uFF0C\u5DF2\u6539\u7528\u7B7E\u5230\u72B6\u6001\u5224\u5B9A";
+    return { state: "ok", code: 0, msg: note, resetAt: 0, credits: left, probe: probe.tries || [] };
   }
   __name(detectBan, "detectBan");
   async function handleBanCheck(request, env, onlyId) {
@@ -5242,6 +5319,7 @@ function tagTrae(a, now){
   if(banRateActive(a)) return '<span class="tag t-warn">\u9650\u6D41</span>';
   if(a.banState==='exhausted') return '<span class="tag t-bad">\u989D\u5EA6\u8017\u5C3D</span>';
   if(a.banState==='restricted') return '<span class="tag t-bad">\u53D7\u9650</span>';
+  if(a.banState==='token_dead') return '<span class="tag t-bad">\u4EE4\u724C\u5931\u6548</span>';
   if(a.signedToday) return '<span class="tag t-ok">\u5DF2\u7B7E</span>';
   if(a.cooldownUntil && a.cooldownUntil > now){
     return '<span class="tag t-warn">\u9650\u6D41 ' + Math.ceil((a.cooldownUntil-now)/60000) + ' \u5206\u949F</span>';
@@ -5249,7 +5327,10 @@ function tagTrae(a, now){
   if(a.lastState==='token_dead') return '<span class="tag t-bad">\u4EE4\u724C\u5931\u6548</span>';
   if(a.lastState==='pending' && a.ranToday) return '<span class="tag t-warn">\u5F85\u786E\u8BA4</span>';
   if(a.lastState==='error' && a.ranToday) return '<span class="tag t-bad">\u7B7E\u5230\u5931\u8D25</span>';
+  // unknown / 无 banState：探活没给出确定结论，如实显示「未检测」，
+  // 绝不能落到「已签」——那会把限流、风控、探测失败全吞掉，用户看到的是一排绿。
   if(!a.hasKeys) return '<span class="tag t-warn">\u7F3A\u8BBE\u5907\u5BC6\u94A5</span>';
+  if(!a.banState || a.banState==='unknown') return '<span class="tag t-idle">\u672A\u68C0\u6D4B</span>';
   return '<span class="tag t-idle">\u4ECA\u65E5\u672A\u7B7E</span>';
 }
 function banHintTrae(a){
@@ -5262,6 +5343,7 @@ function banHintTrae(a){
   if(a.banState==='exhausted') return '<div class="washint">\u79EF\u5206\u5DF2\u8017\u5C3D\uFF0C\u8865\u989D\u540E\u624D\u80FD\u7528</div>';
   if(a.banState==='restricted') return '<div class="washint">\u4E0A\u6E38\u62D2\u7EDD\u8BE5\u8D26\u53F7\u8BF7\u6C42</div>';
   if(a.banState==='token_dead') return '<div class="washint">\u4EE4\u724C\u5931\u6548\uFF0C\u9700\u91CD\u65B0\u626B\u7801</div>';
+  if(a.banState==='unknown' && a.banMsg) return '<div class="washint">\u63A2\u6D3B\u672A\u5F97\u51FA\u7ED3\u8BBA\uFF1A' + esc(String(a.banMsg).slice(0,120)) + '</div>';
   return '';
 }
 
@@ -5293,9 +5375,13 @@ function tagWb(a){
   // \u9650\u6D41/\u989D\u5EA6\u8017\u5C3D\u4E5F\u5FC5\u987B\u5728\u300C\u5DF2\u7B7E\u300D\u4E4B\u524D\u5224\u6389\uFF1A\u7B7E\u5230\u6210\u529F\u4E0D\u4EE3\u8868\u8FD8\u80FD\u7528
   if(banRateActive(a)) return '<span class="tag t-warn">\u9650\u6D41</span>';
   if(a.banState==='exhausted') return '<span class="tag t-bad">\u989D\u5EA6\u8017\u5C3D</span>';
+  if(a.banState==='restricted') return '<span class="tag t-bad">\u53D7\u9650</span>';
+  if(a.banState==='token_dead') return '<span class="tag t-bad">\u4EE4\u724C\u5931\u6548</span>';
   if(a.signedToday) return '<span class="tag t-ok">' + ok + '</span>';
   if(a.lastState==='token_dead') return '<span class="tag t-bad">\u4EE4\u724C\u5931\u6548</span>';
   if(a.lastState==='error' && a.ranToday) return '<span class="tag t-bad">' + bad + '</span>';
+  // 同 tagTrae：unknown 不能被「今日未签」吞掉，否则探测失败看起来一切正常
+  if(!a.banState || a.banState==='unknown') return '<span class="tag t-idle">\u672A\u68C0\u6D4B</span>';
   return '<span class="tag t-idle">' + idle + '</span>';
 }
 /* \u9650\u6D41/\u8017\u5C3D\u7684\u7EA2\u5B57\u63D0\u793A\uFF1A\u76F4\u63A5\u8BF4\u6E05\u695A\u4EC0\u4E48\u65F6\u5019\u89E3\u9650 */
@@ -7158,7 +7244,7 @@ var worker_default = {
       return json({ error: e.message || String(e) }, 500);
     }
   },
-  /** Cloudflare Cron Trigger：当天已全部签到则跳过签到，但快照照写 */
+  /** Cloudflare Cron Trigger：当天已全部签到则跳过签到，但快照照写；封禁检测每次必跑 */
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       (async () => {
@@ -7177,6 +7263,16 @@ var worker_default = {
             console.log("cron done:", JSON.stringify({ at: cronResult && cronResult.at, notifyError: cronResult && cronResult.notifyError || null }));
           }
           await selfCall(env, "https://cron.internal", "/api/snapshot", {});
+          // 封禁检测必须独立于签到：限流是随时发生的，跟今天签没签到毫无关系。
+          // 之前只挂在 /api/run-all 上，用户不点「一键签到」就永远不检测 ——
+          // 这正是「明明被限流，页面却显示正常」的根因。
+          // 两个平台各排一次，用 waitUntil 并行，不阻塞快照。
+          const bc = await Promise.all([
+            selfCall(env, "https://cron.internal", "/api/bancheck", {}).catch((e) => ({ error: String(e && e.message || e) })),
+            selfCall(env, "https://cron.internal", "/trae/api/bancheck", {}).catch((e) => ({ error: String(e && e.message || e) }))
+          ]);
+          const brief = bc.map((r) => (r && r.error ? "err:" + r.error : (Array.isArray(r) ? r.length + "acct" : "ok")));
+          console.log("cron bancheck:", JSON.stringify(brief));
         } catch (err) {
           console.log("cron failed:", String(err && err.message || err));
         }
