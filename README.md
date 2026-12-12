@@ -4,6 +4,22 @@
 
 全部代码在 `worker.js` 一个文件里，是打包产物，没有构建步骤、没有运行时依赖。
 
+**与原版的区别**
+**+**增加了更详细的积分显示
+**+**增加原版没有的WorkBuddy国际版签到
+**+**增加了账号token登录
+**+**WorkBuddy账号封禁和限流显示（trae很快上线）
+**+**增加了积分曲线更直观的展示了积分用量
+**-**删除了Qoder相关代码和显示因为Qoder已停止免费送积分
+
+token登录主要是为了方便接码获取到的账号[e接码]（ejiema.com）
+[token获取器]（https://github.com/king78big/workbuddy-token-get）
+**我正在使用的好用插件**
+[WorkBuddy接入DSH插件]（https://github.com/dingminhua/dsh-connect-workbuddy）
+[trae接入DSH插件]（https://github.com/dingminhua/dsh-connect-trae）
+[dsh内置clash插件]（https://github.com/king78big/dsh-clash-online）（虽然是我自己写的但是用WorkBuddy国际版时不翻墙不能用）
+
+
 > **🔎 在线演示：https://king78big.github.io/workbuddy-checkin-live/**
 > 和部署后的控制台**是同一份界面**（同一套 HTML/CSS/渲染逻辑），只是把后端换成了浏览器里的模拟数据。不用部署、不用登录，随便填个密码就进得去，签到、改名、删号、通知设置都能真的点。数据只存在你自己浏览器里（左下角有「重置」），不发任何网络请求，不含任何真实账号信息。
 
