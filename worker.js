@@ -30,6 +30,39 @@ var Trae = (() => {
   const CODE_ALREADY = 9095;
   const CODE_RATE = 9074;
   const AUTH_FAIL_CODES = [1001, 1002, 401, 403];
+  // ---- 封禁 / 限流探测 ----
+  // 探活必须打真实的 chat 网关：https://trae-api-cn.mchost.guru
+  // 旧注释说「Trae 没有可用 chat 端点（v1/v2/v3 全 404）」是错的——那是域名错，
+  // api.trae.cn 上任何 chat 路径都会落到 Cloudflare 404 页，而真正的网关是 mchost.guru。
+  // chat 的错误一律 HTTP 200 + text/event-stream，判定只能读 SSE 帧里的 code。
+  const CHAT_API = "https://trae-api-cn.mchost.guru";
+  const CHAT_PATH = "/api/agent/v3/llm_utils_chat";
+  // 探活模型必须是 roster 里真实存在、且该账号套餐能用的：实测 glm-5.2 最便宜且稳定可用。
+  const PROBE_MODEL = "glm-5.2";
+  // SSE 帧 code 语义（对齐 dsh-connect-trae 的 CODE_VERDICTS）：
+  //   1005 → 套餐不覆盖该模型（gated，与账号状态无关）
+  //   4001 → 该 function 的 roster 里没有这个 config_name（模型名错，重试无意义）
+  //   4008 → 账号配额耗尽
+  //   4011 → Trae 限流（issue #33 定性）
+  const CHAT_RATE_CODES = [4011];
+  const CHAT_GATED_CODES = [1005];
+  const CHAT_UNSUPPORTED_CODES = [4001];
+  const CHAT_EXHAUST_CODES = [4008];
+  const CHAT_VERSION_CODE = "20260716";
+  const BAN_MARKERS = [
+    "\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A",
+    "\u5F02\u5E38\u884C\u4E3A",
+    "\u5DF2\u88AB\u9650\u5236",
+    "\u9650\u5236\u4F7F\u7528",
+    "\u5C01\u7981",
+    "\u98CE\u63A7",
+    "restricted due to unusual activity",
+    "unusual activity",
+    "account has been restricted",
+    "temporarily restricted",
+    "permanently banned"
+  ];
+  const EXHAUST_CODES = [14018];
   const COOLDOWN_MIN = 55;
   const PEAK_COOLDOWN_MIN = 12;
   const enc = new TextEncoder();
@@ -257,6 +290,44 @@ var Trae = (() => {
   }
   __name(traeFetch, "traeFetch");
   __name2(traeFetch, "traeFetch");
+  // chat 网关比 ug 端点严格得多：缺 x-machine-id / x-uid / x-app-id / x-plugin-channel /
+  // x-ide-version(-code) / X-Ide-Token / X-Cloudide-Token / trace 头，请求会被直接判成非法。
+  function chatHeaders(token, acct) {
+    const traceId = randomHex(16);
+    const h = {
+      Authorization: "Cloud-IDE-JWT " + token,
+      "X-Ide-Token": token,
+      "X-Cloudide-Token": token,
+      "X-User-Region": "CN",
+      "User-Agent": UA,
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      "x-plugin-channel": "icube-ai",
+      "x-app-id": OAUTH_APP_ID,
+      "x-app-version": IDE_VERSION,
+      "x-ide-version": IDE_VERSION,
+      "x-app-version-code": CHAT_VERSION_CODE,
+      "x-ide-version-code": CHAT_VERSION_CODE,
+      "x-custom-trace-id": traceId,
+      "x-flow-traceparent": "04-" + traceId + "-" + traceId.slice(0, 16) + "-01",
+      "request-traffic-type": "prod",
+      "x-request-id": randomHex(16),
+      "x-trae-request-id": randomHex(16)
+    };
+    const did = String(acct?.deviceId ?? "").trim();
+    if (did) h["x-device-id"] = did;
+    const mid = String(acct?.machineId ?? "").trim();
+    if (mid) h["x-machine-id"] = mid;
+    const uid = jwtUid(token);
+    if (uid) h["x-uid"] = uid;
+    h["x-device-type"] = String(acct?.deviceType || "Windows");
+    h["x-os-version"] = String(acct?.osVersion || "10.0.19045");
+    const brand = String(acct?.deviceBrand ?? "").trim();
+    if (brand) h["x-device-brand"] = brand;
+    return h;
+  }
+  __name(chatHeaders, "chatHeaders");
+  __name2(chatHeaders, "chatHeaders");
   function ugHeaders(token, acct) {
     const h = {
       Authorization: "Cloud-IDE-JWT " + token,
@@ -287,6 +358,18 @@ var Trae = (() => {
   }
   __name(jwtExp, "jwtExp");
   __name2(jwtExp, "jwtExp");
+  // chat 网关要求 x-uid，且只认 JWT 里的 data.id（不是 sub）。
+  function jwtUid(token) {
+    try {
+      const json3 = JSON.parse(dec.decode(b64urlDecode(String(token).split(".")[1])));
+      const d = json3 && json3.data;
+      return String((d && d.id) || json3.sub || "");
+    } catch {
+      return "";
+    }
+  }
+  __name(jwtUid, "jwtUid");
+  __name2(jwtUid, "jwtUid");
   async function buildProof(acct, path, clientId, platformCode, refreshToken) {
     const ts = Math.floor(Date.now() / 1e3);
     const nonce = randomHex(16);
@@ -437,6 +520,269 @@ var Trae = (() => {
   }
   __name(creditsOf, "creditsOf");
   __name2(creditsOf, "creditsOf");
+  // ---- 封禁 / 限流 / 额度耗尽 判定 ----
+  function traeCode(j) {
+    if (!j || typeof j !== "object") return 0;
+    const c1 = Number(j.code);
+    if (Number.isFinite(c1) && c1 !== 0) return c1;
+    const err = j.error && typeof j.error === "object" ? j.error : null;
+    const c2 = err ? Number(err.code) : NaN;
+    if (Number.isFinite(c2) && c2 !== 0) return c2;
+    const meta = j.ResponseMetadata && j.ResponseMetadata.Error;
+    const c3 = meta ? Number(meta.Code) : NaN;
+    if (Number.isFinite(c3) && c3 !== 0) return c3;
+    return 0;
+  }
+  __name(traeCode, "traeCode");
+  function traeShown(j) {
+    if (!j || typeof j !== "object") return "";
+    for (const k of ["message", "msg", "displayMsg", "displayTips"]) {
+      const v = j[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+      if (v && typeof v === "object") {
+        if (v.zh) return String(v.zh);
+        if (v.en) return String(v.en);
+      }
+    }
+    const meta = j.ResponseMetadata && j.ResponseMetadata.Error;
+    if (meta && typeof meta.Message === "string" && meta.Message.trim()) return meta.Message.trim();
+    return "";
+  }
+  __name(traeShown, "traeShown");
+  function traeVerdict(j, text) {
+    return (traeShown(j) + " " + String(text || "")).toLowerCase();
+  }
+  __name(traeVerdict, "traeVerdict");
+  // 从 SSE 文本里取出第一个带 code 的帧。chat 网关永远 200 + event-stream，
+  // 只看 HTTP 状态码会把「被限流」和「正常出字」判成同一个结果。
+  function sseFirstCode(text) {
+    const s = String(text || "");
+    let first = null;
+    for (const line of s.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t.startsWith("data:")) continue;
+      const raw = t.slice(5).trim();
+      if (!raw || raw === "[DONE]") continue;
+      let j = null;
+      try {
+        j = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (!j || typeof j !== "object") continue;
+      const code = Number(j.code);
+      if (Number.isFinite(code) && code !== 0) {
+        if (!first) first = { code, message: String(j.message || ""), extra: j.extra ?? null };
+      }
+    }
+    return first;
+  }
+  __name(sseFirstCode, "sseFirstCode");
+  __name2(sseFirstCode, "sseFirstCode");
+  // 真实的 chat 探活：返回 { kind, code, message, bytes }，kind 取值见下方分支。
+  // 一次只花 1 个最小请求；不做多模型轮询，避免把探活变成额外配额消耗。
+  async function chatProbe(token, acct) {
+    const body = JSON.stringify({
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      model: PROBE_MODEL,
+      config_name: PROBE_MODEL,
+      function: "solo_work_lite",
+      stream: true,
+      session_id: crypto.randomUUID()
+    });
+    const res = await traeFetch(CHAT_API + CHAT_PATH, {
+      headers: chatHeaders(token, acct),
+      body,
+      timeout: 25e3
+    });
+    const hit = sseFirstCode(res.text);
+    const bytes = String(res.text || "").length;
+    if (res.status === 429) return { kind: "rate", code: 429, message: "", bytes };
+    if (res.status === 401 || res.status === 403) {
+      return { kind: "token_dead", code: res.status, message: traeShown(res.json) || "", bytes };
+    }
+    if (hit) {
+      const code = hit.code;
+      const message = hit.message || "";
+      if (CHAT_RATE_CODES.indexOf(code) >= 0) return { kind: "rate", code, message, bytes };
+      if (CHAT_EXHAUST_CODES.indexOf(code) >= 0) return { kind: "exhausted", code, message, bytes };
+      if (CHAT_GATED_CODES.indexOf(code) >= 0) return { kind: "gated", code, message, bytes };
+      if (CHAT_UNSUPPORTED_CODES.indexOf(code) >= 0) return { kind: "unsupported", code, message, bytes };
+      return { kind: "unknown", code, message, bytes };
+    }
+    // 没有任何错误帧、且有正文字节 → 真的能出字
+    if (bytes > 0 && /event:(metadata|output|timing_cost|done)/.test(String(res.text || ""))) {
+      return { kind: "ok", code: 0, message: "", bytes };
+    }
+    return { kind: "unknown", code: 0, message: "", bytes };
+  }
+  __name(chatProbe, "chatProbe");
+  __name2(chatProbe, "chatProbe");
+  // 限流是带到期时间的临时状态：到点就当它不存在，页面不该继续挂红章
+  function banExpireAt(a) {
+    if (!a || a.banState !== "rate") return 0;
+    const t = Number(a.banResetAt || 0);
+    return t > 0 ? t : Number(a.banCheckedAt || 0) + 6 * 36e5;
+  }
+  __name(banExpireAt, "banExpireAt");
+  function banEffState(a) {
+    if (!a || !a.banState) return "";
+    if (a.banState === "rate") {
+      const t = banExpireAt(a);
+      return t > 0 && t <= Date.now() ? "" : "rate";
+    }
+    return a.banState;
+  }
+  __name(banEffState, "banEffState");
+  // 限流/配额的到期时间：上游中文网关若在正文里写了「将在 YYYY-MM-DD HH:MM:SS UTC+8 重置」
+  // 就照抄；没写就返回 0，交给 banExpireAt 用「探测时间 + 6 小时」兜底，绝不自己编时间。
+  function parseResetAt(msg) {
+    const s = String(msg || "");
+    const re = /(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\s*UTC\s*([+-])(\d{1,2})(?::?(\d{2}))?/i;
+    const m = re.exec(s);
+    if (!m) return 0;
+    const off = (m[7] === "-" ? -1 : 1) * (Number(m[8]) * 60 + Number(m[9] || 0));
+    const utc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+    if (!Number.isFinite(utc)) return 0;
+    return utc - off * 6e4;
+  }
+  __name(parseResetAt, "parseResetAt");
+  __name2(parseResetAt, "parseResetAt");
+  // 探活的唯一真相来源是 chat 网关：签到状态端点（EP.status）只反映签到活动，
+  // 账号被 chat 限流时它照样回 200，这正是之前「已经被限流但页面不显示」的根因。
+  async function detectBan(token, acct) {
+    let probe;
+    try {
+      probe = await chatProbe(token, acct);
+    } catch (e) {
+      return { state: "unknown", code: 0, msg: String((e && e.message) || e).slice(0, 160), resetAt: 0, credits: null };
+    }
+    let credits = null;
+    try {
+      credits = await creditsOf(token, acct);
+    } catch {
+      credits = null;
+    }
+    const mark = (state, code, msg, resetAt) => ({
+      state,
+      code: code || 0,
+      msg: String(msg || "").slice(0, 200),
+      resetAt: resetAt || parseResetAt(msg) || 0,
+      credits
+    });
+    if (probe.kind === "rate") {
+      return mark("rate", probe.code || CODE_RATE, probe.message || "\u4E0A\u6E38\u9650\u6D41\uFF08chat \u63A2\u6D3B\u547D\u4E2D\uFF09");
+    }
+    if (probe.kind === "exhausted") {
+      return mark("exhausted", probe.code, probe.message || "\u79EF\u5206\u5DF2\u7528\u5C3D");
+    }
+    if (probe.kind === "token_dead") {
+      return mark("token_dead", probe.code, probe.message || "\u4EE4\u724C\u5931\u6548");
+    }
+    if (probe.kind === "unknown" && probe.code) {
+      // 认不出的 code 仍要如实反映，不能静默当成功
+      return mark("unknown", probe.code, probe.message || ("code " + probe.code));
+    }
+    // gated / unsupported 说的是「探活模型」而不是账号本身：
+    // 这时退回签到状态端点复核，别把一个好好的账号标成受限。
+    let st;
+    try {
+      st = await traeFetch(EP.status, { headers: ugHeaders(token, acct), body: REQ_BODY });
+    } catch (e) {
+      return mark("unknown", 0, String((e && e.message) || e).slice(0, 160));
+    }
+    const j = st.json;
+    const code = traeCode(j);
+    const verdict = traeVerdict(j, st.text);
+    const shown = traeShown(j);
+    if (st.status === 429 || code === CODE_RATE) {
+      return mark("rate", code || CODE_RATE, shown || "\u9650\u6D41");
+    }
+    if (EXHAUST_CODES.indexOf(code) >= 0) {
+      return mark("exhausted", code, shown || "\u79EF\u5206\u5DF2\u7528\u5C3D");
+    }
+    // 封禁文案优先于「令牌失效」：被封号时上游同样回鉴权失败，只认 code 会误判成掉令牌
+    if (BAN_MARKERS.some((m) => verdict.indexOf(m.toLowerCase()) >= 0)) {
+      return mark("banned", code, shown || "\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A\uFF0C\u5DF2\u88AB\u9650\u5236\u4F7F\u7528");
+    }
+    if (st.status === 403) {
+      return mark("restricted", code, shown || "\u8BF7\u6C42\u88AB\u7B56\u7565\u62D2\u7EDD");
+    }
+    if (AUTH_FAIL_CODES.indexOf(code) >= 0 || st.status === 401) {
+      return mark("token_dead", code, shown || "\u4EE4\u724C\u5931\u6548");
+    }
+    if (code !== 0) {
+      return mark("unknown", code, shown || ("code " + code));
+    }
+    if (j && j.enable === false) {
+      return mark("restricted", 0, "\u7B7E\u5230\u6D3B\u52A8\u672A\u5BF9\u8BE5\u8D26\u53F7\u5F00\u653E");
+    }
+    const left = typeof credits === "number" ? credits : (j && typeof j.credits === "number" ? j.credits : null);
+    if (typeof left === "number" && left <= 0) {
+      return mark("exhausted", 0, "\u79EF\u5206\u5DF2\u7528\u5C3D");
+    }
+    // chat 探活能出字 = 真的可用；此时若被 gated/unsupported 挡住只是探活模型的问题，
+    // 在 msg 里说清楚，state 仍然是 ok。
+    const note = probe.kind === "ok" ? "" : "\u63A2\u6D3B\u6A21\u578B " + PROBE_MODEL + " \u4E0D\u53EF\u7528\uFF08" + probe.kind + " " + (probe.code || "") + "\uFF09\uFF0C\u5DF2\u6539\u7528\u7B7E\u5230\u72B6\u6001\u5224\u5B9A";
+    return { state: "ok", code: 0, msg: note, resetAt: 0, credits: left };
+  }
+  __name(detectBan, "detectBan");
+  async function handleBanCheck(request, env, onlyId) {
+    let list = await listAccounts(env);
+    if (onlyId) list = list.filter((x) => String((x && x.id) || "") === String(onlyId));
+    const out = [];
+    for (const meta of list) {
+      const a = await getAccount(env, meta.id);
+      if (!a) continue;
+      const row = { id: a.id, label: a.label };
+      try {
+        let token = String(a.accessToken || "");
+        const exp = jwtExp(token);
+        if (!token || !exp || exp * 1e3 - Date.now() < 12e4) {
+          const t = await refreshTokens(a);
+          token = t.accessToken;
+          a.refreshToken = t.refreshToken;
+          a.accessToken = token;
+          a.accessExp = jwtExp(token);
+          a.tokenRefreshedAt = Date.now();
+          await putAccount(env, a);
+        }
+        const v = await detectBan(token, a);
+        a.banState = v.state;
+        a.banMsg = v.msg || "";
+        a.banCode = v.code || null;
+        a.banCheckedAt = Date.now();
+        a.banResetAt = v.resetAt || null;
+        if (typeof v.credits === "number") a.credits = Math.round(v.credits * 100) / 100;
+        await putAccount(env, a);
+        row.banState = v.state;
+        row.banMsg = a.banMsg;
+        row.banCode = a.banCode;
+        row.banResetAt = a.banResetAt;
+        row.credits = a.credits == null ? null : a.credits;
+      } catch (e) {
+        const msg = String((e && e.message) || e).slice(0, 160);
+        // 只有「刷新令牌被上游拒绝」才算掉令牌；网络类异常保持 unknown，别把账号标死
+        const isAuth = /refresh|token|\u4EE4\u724C|\u5931\u6548|authenticate/i.test(msg);
+        a.banState = isAuth ? "token_dead" : "unknown";
+        a.banMsg = msg;
+        a.banCheckedAt = Date.now();
+        a.banResetAt = null;
+        await putAccount(env, a).catch(() => null);
+        row.banState = a.banState;
+        row.banMsg = msg;
+        row.banResetAt = null;
+      }
+      out.push(row);
+    }
+    return json2({
+      at: new Date(Date.now() + 8 * 36e5).toISOString().replace("Z", " +08:00"),
+      accounts: out.length,
+      banned: out.filter((r) => r.banState === "banned").length,
+      results: out
+    });
+  }
+  __name(handleBanCheck, "handleBanCheck");
   const acctKey = /* @__PURE__ */ __name2((id) => `acct:${id}`, "acctKey");
   const INDEX_KEY = "index:accounts";
   async function listAccounts(env) {
@@ -763,6 +1109,11 @@ var Trae = (() => {
         totalCredit: a.totalCredit ?? 0,
         totalSigned: a.totalSigned ?? 0,
         cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+        banState: banEffState(a),
+        banMsg: banEffState(a) === "banned" ? "\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A\uFF0C\u5DF2\u88AB\u9650\u5236\u4F7F\u7528\uFF08\u4E0A\u6E38\u98CE\u63A7\uFF09" : (banEffState(a) === "" ? "" : (a.banMsg || "")),
+        banCode: banEffState(a) === "" ? null : (a.banCode == null ? null : a.banCode),
+        banResetAt: banEffState(a) === "rate" ? (a.banResetAt || null) : null,
+        banCheckedAt: banEffState(a) === "" ? null : (a.banCheckedAt || null),
         hasKeys: !!(a.privateKeyPem && a.publicKeyPem),
         hasDevice: !!String(a.deviceId || "").trim(),
         // 鏈嶅姟绔綋鍦哄垽瀹氾紝閬垮厤鍓嶇鎷垮巻鍙茬姸鎬佽法澶╂畫鐣?
@@ -1353,6 +1704,7 @@ ${lines.join("\n")}
         if (path === "/api/login/claim" && method === "POST") return handleLoginClaim(request, env);
         if (path === "/api/list" && method === "GET") return handleList(request, env);
         if (path === "/api/probe" && method === "GET") return handleProbe(request, env, url.searchParams.get("id") || "");
+        if (path === "/api/bancheck" && method === "POST") return handleBanCheck(request, env, url.searchParams.get("id") || "");
         if (path === "/api/accounts/remove" && method === "POST") return handleRemove(request, env);
         if (path === "/api/export" && method === "POST") return handleExportAccounts(request, env, url.searchParams.get("id") || "");
         if (path === "/api/rename" && method === "POST") return handleRename(request, env);
@@ -2461,7 +2813,11 @@ var WorkBuddy = (() => {
     const now = Date.now();
     const today = new Date(now + 8 * 3600 * 1e3).toISOString().slice(0, 10);
     const region = regionOf(acct.region).key;
-    if (!force && acct.lastOkDate === today && acct.lastState !== "error") {
+    // \u4ECA\u65E5\u5DF2\u5B8C\u6210\u4F46\u5F53\u65E5\u79EF\u5206\u8FD8\u6CA1\u8BB0\u4E0B\u6765\u65F6\u4E0D\u80FD\u8DF3\u8FC7\uFF1A
+    // \u5426\u5219\u65E9\u5E74\uFF08UI \u8FD8\u6CA1\u300C\u672C\u6B21\u300D\u5217\u65F6\uFF09\u7B7E\u7684\u5F55\u6C38\u8FDC\u8865\u4E0D\u4E0A\u5F53\u65E5\u589E\u91CF\u3002
+    // \u56FD\u9645\u7248\u4E0D\u53D1\u79EF\u5206\u3001\u4E5F\u4ECE\u4E0D\u5199 lastCredit\uFF0C\u5FC5\u987B\u6392\u9664\uFF0C\u5426\u5219\u6BCF\u5929\u90FD\u4F1A\u88AB\u5F53\u6210\u300C\u672A\u8BB0\u5F55\u300D\u53CD\u590D\u8BF7\u6C42\u4E0A\u6E38\u3002
+    if (!force && acct.lastOkDate === today && acct.lastState !== "error"
+      && (region === "intl" || acct.lastCredit != null)) {
       return { id: acct.id, label: acct.label, region, state: "skipped", msg: "\u4ECA\u65E5\u5DF2\u5B8C\u6210" };
     }
     let tokens;
@@ -2500,6 +2856,8 @@ var WorkBuddy = (() => {
     }
     let streak = null;
     let total = null;
+    // \u4E0A\u6E38\u5F53\u65E5\u5B9E\u53D1\u79EF\u5206\uFF1A\u300C\u4ECA\u65E5\u5DF2\u7B7E\u300D\u65F6\u672C\u6B21\u8BF7\u6C42\u62FF\u4E0D\u5230 credit\uFF0C\u53EA\u80FD\u4ECE\u6D3B\u52A8\u72B6\u6001\u91CC\u53D6
+    let todayCredit = null;
     if (isIntl) {
       // \u56FD\u9645\u7248\u6CA1\u6709\u7B7E\u5230\u6D3B\u52A8\uFF0C\u9760\u6BCF\u65E5\u6D3B\u8DC3\u4FDD\u53F7\uFF1B\u79EF\u5206\u4F59\u989D\u53D6\u8D44\u6E90\u6C47\u603B\uFF0C\u8FDE\u7B7E\u53D6 growth streak
       try {
@@ -2534,6 +2892,11 @@ var WorkBuddy = (() => {
         if (st.ok) {
           streak = st.data.streak_days ?? null;
           if (total == null) total = st.data.total_credits ?? null;
+          // today_credit 是当日已发放的积分（含补签、连签奖励），比 daily_credit 更贴近真实增量。
+          // 只认正数：上游在「今天还没发分」时可能给 0 占位，若当成有效值回填，
+          // 会把先前记下的真实 +100 覆盖成 +0。
+          const tc = num(st.data.today_credit);
+          if (tc !== null && tc > 0) todayCredit = tc;
           if ((st.data.today_checked_in === true || st.data.checked_in_today === true) && result.state === "error") {
             result = { state: "already", credit: 0 };
           }
@@ -2558,6 +2921,17 @@ var WorkBuddy = (() => {
       if (!isIntl && result.state === "checked") {
         acct.lastCredit = result.credit;
         acct.totalSigned = (acct.totalSigned ?? 0) + 1;
+      }
+      // \u300C\u4ECA\u65E5\u5DF2\u7B7E\u300D\u65F6\u672C\u6B21\u8BF7\u6C42\u62FF\u4E0D\u5230 credit\uFF08code=10001\uFF09\uFF0C
+      // \u4F46\u6D3B\u52A8\u72B6\u6001\u91CC\u6709 today_credit\uFF0C\u4E0D\u56DE\u586B\u7684\u8BDD\u754C\u9762\u6C38\u8FDC\u663E\u793A\u4E0D\u51FA\u5F53\u65E5\u52A0\u4E86\u591A\u5C11\u5206\u3002
+      if (!isIntl && result.state === "already" && todayCredit !== null) {
+        acct.lastCredit = todayCredit;
+        acct.lastMsg = `\u4ECA\u65E5\u5DF2\u7B7E \u00B7 +${todayCredit} \u79EF\u5206`;
+      } else if (!isIntl && result.state === "already") {
+        // \u4E0A\u6E38\u72B6\u6001\u67E5\u8BE2\u5931\u8D25\uFF08today_credit \u4E0D\u53EF\u77E5\uFF09\u3002\u6B64\u65F6 lastOkDate \u5DF2\u88AB\u63A8\u5230\u4ECA\u5929\uFF0C
+        // \u82E5\u4E0D\u6E05\u6389\uFF0C\u754C\u9762\u4F1A\u628A\u6628\u5929\u7684 +100 \u5F53\u6210\u4ECA\u5929\u7684\u589E\u91CF\uFF08\u5047\u6570\u636E\uFF09\u3002
+        // \u5168\u56FD\u5185\u7248\u90FD\u6309\u8FD9\u6761\u8D70\uFF1A\u5B81\u53EF\u663E\u793A\u300C\u2014\u300D\uFF0C\u4E5F\u4E0D\u7B97\u9519\u65E5\u671F\u3002
+        acct.lastCredit = null;
       }
       if (isIntl && result.state === "checked") acct.totalSigned = (acct.totalSigned ?? 0) + 1;
     }
@@ -2868,6 +3242,7 @@ var WorkBuddy = (() => {
   async function handleList(request, env) {
     const list = await listAccounts(env);
     const out = [];
+    const today = new Date(Date.now() + 8 * 36e5).toISOString().slice(0, 10);
     for (const meta of list) {
       const a = await getAccount(env, meta.id);
       if (!a) continue;
@@ -2895,6 +3270,8 @@ var WorkBuddy = (() => {
         lastOkDate: a.lastOkDate ?? null,
         streak: a.streak ?? null,
         total: a.total ?? null,
+        // \u672C\u6B21\u83B7\u5F97\u7684\u79EF\u5206\uFF1AUI \u9700\u8981\u5355\u72EC\u7684\u300C\u672C\u6B21\u300D\u5217\uFF0C\u4E0D\u80FD\u62FF total\uFF08\u4F59\u989D\uFF09\u5145\u5F53
+        lastCredit: a.lastCredit ?? null,
         plan: a.plan ?? null,
         totalSigned: a.totalSigned ?? 0,
         authMode: a.authMode === "token" ? "token" : "refresh",
@@ -2910,7 +3287,9 @@ var WorkBuddy = (() => {
         // \u6C38\u8FDC\u4E0D\u8FD4\u56DE\u4EE4\u724C\uFF0C\u8FDE\u6307\u7EB9\u90FD\u4E0D\u7ED9
       });
     }
-    return json2({ count: out.length, accounts: out });
+    // \u4E0E Trae \u4FA7\u5BF9\u9F50\uFF1A\u628A\u670D\u52A1\u7AEF\u7684\u300C\u4ECA\u5929\u300D\u4E00\u8D77\u4E0B\u53D1\u3002
+    // \u5426\u5219\u524D\u7AEF state.today \u53EA\u80FD\u9760 Trae \u5217\u8868\u586B\uFF0C\u53EA\u52A0\u8F7D WorkBuddy \u65F6\u65E5\u671F\u95E8\u7981\u4F1A\u5931\u6548\u3002
+    return json2({ count: out.length, today, accounts: out });
   }
   __name(handleList, "handleList");
   async function handleProbe(request, env, onlyId) {
@@ -2938,7 +3317,9 @@ var WorkBuddy = (() => {
           }
         } catch {
         }
-        const pk = { PageNumber: 1, PageSize: 50, Status: [0, 3], OnlyValidPeriod: true, IsDisplayTotalInfo: true, OrderBy: "endTime", SortBy: "asc" };
+        // PageSize 必须给足：上游默认只回 50 条，而一个账号的积分包能到 50+（签到一次一个包），
+        // 真实余额经常正好落在第 50 条之后，截断就会把「有余额的包」整段丢掉。
+        const pk = { PageNumber: 1, PageSize: 100, Status: [0, 3], OnlyValidPeriod: true, IsDisplayTotalInfo: true, OrderBy: "endTime", SortBy: "asc" };
         const calls = [
           ["/v2/billing/meter/checkin-activity-status", "{}"],
           ["/billing/meter/get-user-resource-summary", "{}"]
@@ -2957,12 +3338,27 @@ var WorkBuddy = (() => {
           const sum = row.calls["/billing/meter/get-user-resource-summary"] || {};
           const codes = (sum.data && sum.data.Packages || []).map((x) => x.PackageCode).filter(Boolean);
           for (const p of ["/billing/meter/get-user-resource-paid-packages", "/billing/meter/get-user-resource-free-packages"]) {
-            try {
-              const r = await wbFetch(p, { headers: domHeader, body: JSON.stringify(Object.assign({}, pk, { PackageCodes: codes })), region: row.region });
-              row.calls[p] = r.json;
-            } catch (e) {
-              row.calls[p] = "ERR " + String(e && e.message || e).slice(0, 140);
+            // \u5206\u9875\u62FF\u5168\uFF1APageSize=100 \u5DF2\u7ECF\u591F\u5927\uFF0C\u4F46 TotalCount \u53EF\u80FD\u66F4\u5927\uFF0C
+            // \u62FF\u5230\u7684\u5305\u6570\u4E0D\u591F TotalCount \u5C31\u7EE7\u7EED\u7FFB\u9875\uFF08\u4E0A\u6E38\u4E0D\u6536 PageSize>=500\uFF09\u3002
+            const accs = [];
+            let totalCount = null;
+            for (let page = 1; page <= 8; page++) {
+              let r;
+              try {
+                r = await wbFetch(p, { headers: domHeader, body: JSON.stringify(Object.assign({}, pk, { PageNumber: page, PackageCodes: codes })), region: row.region });
+              } catch (e) {
+                if (page === 1) row.calls[p] = "ERR " + String(e && e.message || e).slice(0, 140);
+                break;
+              }
+              const d = (r && r.json && r.json.data) || {};
+              const got = Array.isArray(d.Accounts) ? d.Accounts : [];
+              const tc = numOr(d.TotalCount);
+              if (tc !== null) totalCount = tc;
+              for (const x of got) accs.push(x);
+              if (!got.length || got.length < (pk.PageSize || 50)) break;
+              if (totalCount !== null && accs.length >= totalCount) break;
             }
+            row.calls[p] = { code: 0, msg: "OK", data: { Accounts: accs, TotalCount: totalCount === null ? accs.length : totalCount } };
           }
         } catch {
         }
@@ -3441,7 +3837,10 @@ async function snapshotHistory(env, nowTs) {
       for (const r of liveRows) if (r && r.id) liveById[String(r.id)] = r;
       const accs = [];
       for (const a of accounts) {
-        const g = numOr(a.lastCredit);
+        // \u53EA\u7EDF\u8BA1\u300C\u4ECA\u5929\u786E\u5B9E\u7B7E\u5230\u8FC7\u300D\u7684\u8D26\u53F7\uFF1AlastCredit \u662F\u4E0A\u4E00\u6B21\u7B7E\u5230\u7684\u5FEB\u7167\u503C\uFF0C
+        // \u4E0D\u52A0\u65E5\u671F\u9650\u5B9A\u4F1A\u628A\u6628\u5929\u7684 +100 \u53CD\u590D\u6EDA\u8FDB\u4ECA\u5929\u7684 gain\u3002
+        const signedToday = a.signedToday === true || a.lastOkDate === day;
+        const g = signedToday ? numOr(a.lastCredit) : null;
         if (g !== null) gain += g;
         const live = liveById[String(a.id || "")];
         const b = live && typeof live.remain === "number" ? live.remain
@@ -3568,8 +3967,38 @@ function daysFromSec(sec) {
   const n = numOr(sec);
   if (!n) return null;
   const ms = n > 1e12 ? n : n * 1e3;
-  return Math.ceil((ms - Date.now()) / 864e5);
+  const now = Date.now();
+  // \u5269\u4F59\u65F6\u95F4\u5FC5\u987B\u662F\u771F\u5B9E\u503C\uFF1A\u65E2\u4E0D\u80FD ceil \u4E5F\u4E0D\u80FD floor\u3002
+  // \u539F\u6765\u7528 Math.ceil((ms-now)/864e5)\uFF0C14.37 \u5929\u4F1A\u88AB\u8BF4\u6210\u300C\u5269 15 \u5929\u300D\uFF0C
+  // \u7528\u6237\u7167\u7740 15 \u5929\u53BB\u5B89\u6392\uFF0C\u7ED3\u679C\u7B2C 15 \u5929\u4E00\u65E9\u79EF\u5206\u5C31\u6CA1\u4E86\u3002
+  // \u8FD9\u91CC\u6539\u4E3A\u4FDD\u7559 2 \u4F4D\u5C0F\u6570\u7684\u5929\u6570\uFF08\u4EC3\u503C\uFF09\uFF0C\u5C55\u793A\u5C42\u518D\u7528 fmtLeft \u62C6\u6210\u5929/\u5C0F\u65F6/\u5206\u3002
+  // \u5DF2\u8FC7\u671F\u7EDF\u4E00\u8FD4\u56DE\u8D1F\u6570\uFF0C\u5C55\u793A\u5C42\u624D\u80FD\u533A\u5206\u300C\u5DF2\u8FC7\u671F\u300D\u4E0E\u300C\u4ECA\u5929\u5230\u671F\u300D\u3002
+  return Math.round((ms - now) / 864e5 * 100) / 100;
 }
+// \u628A\u5269\u4F59\u5929\u6570\uFF08\u5C0F\u6570\uFF09\u8F6C\u6210\u771F\u5B9E\u53EF\u8BFB\u6587\u6848\uFF1A
+//   >365  \u2192 \u957F\u671F
+//   >=1   \u2192 N \u5929 M \u5C0F\u65F6\uFF08\u4E0D\u8DB3 1 \u5C0F\u65F6\u5C31\u53EA\u5199\u5929\uFF09
+//   <1    \u2192 N \u5C0F\u65F6 M \u5206\uFF0C\u4E0D\u8DB3 1 \u5C0F\u65F6\u5199 M \u5206\uFF0C\u4E0D\u8DB3 1 \u5206\u5199\u300C\u5373\u5C06\u5230\u671F\u300D
+//   <=0   \u2192 \u5DF2\u8FC7\u671F
+function fmtLeft(days) {
+  if (typeof days !== "number" || !isFinite(days)) return "";
+  if (days <= 0) {
+    const over = -days;
+    if (over < 1) return "\u5DF2\u8FC7\u671F";
+    return "\u5DF2\u8FC7\u671F";
+  }
+  if (days > 365) return "\u957F\u671F";
+  const totalMin = Math.floor(days * 1440);
+  const d = Math.floor(totalMin / 1440);
+  const h = Math.floor((totalMin % 1440) / 60);
+  const m = totalMin % 60;
+  if (d >= 1) return h ? d + " \u5929 " + h + " \u5C0F\u65F6" : d + " \u5929";
+  if (h >= 1) return m ? h + " \u5C0F\u65F6 " + m + " \u5206" : h + " \u5C0F\u65F6";
+  if (m >= 1) return m + " \u5206\u949F";
+  return "\u5373\u5C06\u5230\u671F";
+}
+__name(fmtLeft, "fmtLeft");
+__name2(fmtLeft, "fmtLeft");
 __name(daysFromSec, "daysFromSec");
 __name2(daysFromSec, "daysFromSec");
 function daysFromStr(s) {
@@ -3578,7 +4007,8 @@ function daysFromStr(s) {
   const m = t.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
   const ms = m ? Date.parse(m[1] + "-" + m[2] + "-" + m[3] + "T" + m[4] + ":" + m[5] + ":" + (m[6] || "00") + "+08:00") : Date.parse(t);
   if (!ms || Number.isNaN(ms)) return null;
-  return Math.ceil((ms - Date.now()) / 864e5);
+  // \u540C daysFromSec\uFF1A\u4E0D\u80FD ceil \u6210\u6574\u5929\uFF0C\u5426\u5219\u53C8\u4F1A\u591A\u62A5\u4E00\u5929
+  return Math.round((ms - Date.now()) / 864e5 * 100) / 100;
 }
 __name(daysFromStr, "daysFromStr");
 __name2(daysFromStr, "daysFromStr");
@@ -3586,12 +4016,16 @@ function groupPacks(packs) {
   const map = {};
   for (const p of packs) {
     const k = String(p.name || "");
-    if (!map[k]) map[k] = { name: k, left: 0, exp: null, days: null, n: 0 };
-    map[k].left = Math.round((map[k].left + (Number(p.left) || 0)) * 100) / 100;
-    map[k].n++;
-    if (p.exp && (!map[k].exp || p.exp < map[k].exp)) {
-      map[k].exp = p.exp;
-      map[k].days = p.days;
+    // \u540C\u540D\u5305\u5FC5\u987B\u6309\u300C\u540C\u4E00\u5230\u671F\u65E5\u300D\u624D\u80FD\u5408\u5E76\uFF1A
+    // \u540C\u540D\u4E0D\u540C\u671F\u7684\u5305\u5408\u5E76\u540E\u53D6\u6700\u65E9\u5230\u671F\uFF0C\u4F1A\u628A\u540E\u671F\u90A3\u6279\u4F59\u989D
+    // \u8BF4\u6210\u300C\u51E0\u5929\u540E\u5230\u671F\u300D\uFF0C\u4F59\u989D\u672C\u6765\u8FD8\u80FD\u7528\u4E00\u4E2A\u6708\u3002
+    const key = k + "@" + (p.exp || 0);
+    if (!map[key]) map[key] = { name: k, left: 0, exp: p.exp || null, days: p.days === void 0 ? null : p.days, n: 0 };
+    map[key].left = Math.round((map[key].left + (Number(p.left) || 0)) * 100) / 100;
+    map[key].n++;
+    if (p.exp && (!map[key].exp || p.exp < map[key].exp)) {
+      map[key].exp = p.exp;
+      map[key].days = p.days;
     }
   }
   return Object.keys(map).map((k) => map[k]).sort((a, b) => (a.exp || 0) - (b.exp || 0));
@@ -3623,23 +4057,36 @@ async function balancesOf(env) {
         if (limit <= 0) continue;
         packs.push({
           name: String(p.display_desc || p.entitlement_base_info && p.entitlement_base_info.product_extra && "" || ""),
-          left: Math.max(limit - used, 0),
+          left: round2(Math.max(limit - used, 0)),
           limit,
           exp,
           days: exp ? daysFromSec(exp) : null
         });
-        if (limit - used > 0 && exp > 0 && (!nearest || exp < nearest.exp)) nearest = { exp, left: limit - used, name: String(p.display_desc || "") };
+        if (limit - used > 0 && exp > 0 && (!nearest || exp < nearest.exp)) nearest = { exp, left: round2(limit - used), name: String(p.display_desc || "") };
       }
       packs.sort((a2, b) => (a2.exp || 0) - (b.exp || 0));
+      // \u540C\u6837\u53EA\u770B\u6709\u4F59\u989D\u3001\u4E14\u4E00\u5E74\u5185\u4F1A\u5230\u671F\u7684\u5305\uFF1B\u8D85\u957F\u6709\u6548\u671F\u7684\u5305\u4E0D\u80FD\u5145\u5F53\u4E3B\u663E\u793A\u3002
+      let lastExp = 0;
+      let longTerm = 0;
+      const near = Date.now() + 365 * 864e5;
+      for (const p of packs) {
+        if (!((Number(p.left) || 0) > 0)) continue;
+        if (p.exp && p.exp <= near) { if (p.exp > lastExp) lastExp = p.exp; }
+        else longTerm += Number(p.left) || 0;
+      }
       if (remain !== null) total += remain;
       rows.push({
         id: String(a.id || ""),
         label: a.label || a.id,
         remain,
+        // \u4E3B\u663E\u793A\u53D6\u6700\u65E9\u4E00\u6279\uFF08\u771F\u6B63\u5F00\u59CB\u6389\u79EF\u5206\u7684\u65F6\u95F4\uFF09\uFF0C\u4E0E WorkBuddy \u4FA7\u4E00\u81F4
         expireAt: nearest ? nearest.exp * 1e3 : null,
         days: nearest ? daysFromSec(nearest.exp) : null,
+        lastExpireAt: lastExp ? lastExp * 1e3 : null,
+        lastDays: lastExp ? daysFromSec(lastExp) : null,
+        longTerm: longTerm > 0 ? Math.round(longTerm * 100) / 100 : null,
         note: nearest ? nearest.name + " " + nearest.left : "",
-        packs: groupPacks(packs),
+        packs: groupPacks(packs.filter((p) => (Number(p.left) || 0) > 0)),
         err: a.error || null
       });
     }
@@ -3659,57 +4106,55 @@ async function balancesOf(env) {
       const sum = (calls["/billing/meter/get-user-resource-summary"] || {}).data || {};
       let remain = numOr(sum.TotalCredits);
       const packs = [];
-      // \u5B9E\u65F6\u5269\u4F59\u4EE5 get-user-resource-summary \u7684 Packages[].CycleRemain \u4E3A\u51C6\uFF1A
-      // free/paid \u63A5\u53E3\u7684 CapacityRemain \u662F\u521D\u59CB\u5BB9\u91CF\u3001\u4E0D\u6263\u5B9E\u65F6\u7528\u91CF\uFF0C\u4F1A\u8BA9\u8BE6\u60C5\u989D\u5EA6\u865A\u9AD8
-      const cycleMap = {};
-      for (const sp of Array.isArray(sum.Packages) ? sum.Packages : []) {
-        const code = String(sp.PackageCode || "");
-        const nm = String(sp.PackageName || "");
-        const cr = numOr(sp.CycleRemainCapacity);
-        if (cr === null) continue;
-        if (code) cycleMap[code] = cr;
-        if (nm && nm !== code) cycleMap[nm] = cr;
-      }
-      const byCode = {};
+      // \u300C\u5269\u4F59 N \u5929\u300D\u5FC5\u987B\u6309\u300C\u771F\u6B63\u8FD8\u6709\u4F59\u989D\u7684\u5305\u300D\u91CC\u6700\u65E9\u5230\u671F\u7684\u90A3\u4E2A\u7B97\uFF1A
+      // \u4E0D\u80FD\u62FF\u540C\u4E00 PackageCode \u7684\u6700\u65E9\u65E5\u671F\uFF08\u90A3\u4E2A\u5305\u5F88\u53EF\u80FD\u5DF2\u7ECF\u7528\u5149\uFF09\uFF0C
+      // \u5426\u5219\u4F1A\u628A\u4E00\u4E2A\u6708\u540E\u624D\u5230\u671F\u7684\u4F59\u989D\u62A5\u6210\u300C\u5269 1 \u5929\u300D\u3002
+      // \u6BCF\u4E2A\u5305\u7684\u5269\u4F59\u7528 CycleCapacityRemainPrecise\uFF08\u9AD8\u7CBE\u5EA6\uFF09\uFF0C\u6CA1\u6709\u624D\u9000\u56DE CapacityRemain\u3002
+      const seenPack = {};
       for (const key of ["/billing/meter/get-user-resource-free-packages", "/billing/meter/get-user-resource-paid-packages"]) {
         const accs = ((calls[key] || {}).data || {}).Accounts || [];
         for (const p of accs) {
           const code = String(p.PackageCode || "");
           const nm = String(p.PackageName || p.PackageCode || "\u79EF\u5206\u5305");
           const exp = numOr(p.DeductionEndTime);
-          const uniq = code || nm;
-          if (!byCode[uniq]) byCode[uniq] = { name: nm, left: 0, exp: exp || null };
-          byCode[uniq].left += numOr(p.CapacityRemain) || 0;
-          if (exp && (!byCode[uniq].exp || exp < byCode[uniq].exp)) byCode[uniq].exp = exp;
+          const precise = p.CycleCapacityRemainPrecise !== void 0 && p.CycleCapacityRemainPrecise !== "" ? numOr(p.CycleCapacityRemainPrecise) : null;
+          const left = precise !== null ? precise : (numOr(p.CycleCapacityRemain) !== null ? numOr(p.CycleCapacityRemain) : numOr(p.CapacityRemain) || 0);
+          // \u540C\u4E00\u4E2A\u5305\u4F1A\u5728 free/paid \u4E24\u4E2A\u63A5\u53E3\u91CC\u5404\u51FA\u73B0\u4E00\u6B21\uFF0C\u6309\u8D44\u6E90\u6807\u8BC6\u53BB\u91CD
+          const rid = String(p.ResourceId || "") + "|" + code + "|" + String(exp || 0) + "|" + String(p.AccountId || "");
+          if (seenPack[rid]) continue;
+          seenPack[rid] = 1;
+          packs.push({ name: nm, left: Math.round((left || 0) * 100) / 100, exp: exp || null, days: exp ? daysFromSec(exp) : null });
         }
-      }
-      for (const uniq of Object.keys(byCode)) {
-        const b = byCode[uniq];
-        const cr = cycleMap[uniq] !== undefined && cycleMap[uniq] !== null ? cycleMap[uniq] : cycleMap[b.name];
-        packs.push({
-          name: b.name,
-          left: (cr !== undefined && cr !== null) ? Math.round(cr * 100) / 100 : Math.round(b.left * 100) / 100,
-          exp: b.exp || null,
-          days: b.exp ? daysFromSec(b.exp) : null
-        });
       }
       packs.sort((x, y) => (x.exp || 0) - (y.exp || 0));
+      const livePacks = packs.filter((p) => (Number(p.left) || 0) > 0);
       let nearest = null;
-      for (const p of packs) {
-        if (p.left > 0 && p.exp) {
-          nearest = p;
-          break;
-        }
-      }
+      let lastExp = null;
+      let longTerm = 0;
+      for (const p of livePacks) if (p.exp && (!nearest || p.exp < nearest.exp)) nearest = p;
+      // \u300C\u79EF\u5206\u6709\u6548\u671F\u81F3\u300D\u53D6\u4E00\u5E74\u5185\u771F\u6B63\u4F1A\u5230\u671F\u7684\u6700\u540E\u4E00\u6279\uFF1B
+      // \u4F53\u9A8C\u7248 / Free Plan \u90A3\u7C7B 3000 \u5929\u7684\u5305\u6709\u4F59\u989D\u4E5F\u4E0D\u80FD\u5F53\u4E3B\u663E\u793A\uFF0C\u5426\u5219\u6EE1\u5C4F 2035 \u5E74\u3002
+      const near = Date.now() + 365 * 864e5;
+      for (const p of livePacks) if (p.exp && p.exp <= near && (!lastExp || p.exp > lastExp)) lastExp = p.exp;
+      for (const p of livePacks) if (!p.exp || p.exp > near) longTerm += Number(p.left) || 0;
       if (remain !== null) total += remain;
+      // \u6CA1\u4F59\u989D\u5C31\u6CA1\u6709\u300C\u5269\u4F59\u65F6\u95F4\u300D\u53EF\u8A00\uFF1A\u4E0D\u80FD\u62FF\u7B7E\u5230\u6D3B\u52A8\u7684 end_time \u5192\u5145\u79EF\u5206\u5230\u671F\u65E5\uFF0C
+      // \u5426\u5219\u4F1A\u51FA\u73B0\u300C0 \u79EF\u5206 \u5269 21 \u5929\u300D\u8FD9\u79CD\u81EA\u76F8\u77DB\u76FE\u7684\u884C\u3002
+      const noBal = remain !== null && remain <= 0;
+      // \u4E3B\u663E\u793A = \u6700\u65E9\u4E00\u6279\u8FD8\u6709\u4F59\u989D\u7684\u5305\u5230\u671F\uFF08\u771F\u6B63\u5F00\u59CB\u6389\u79EF\u5206\u7684\u65F6\u95F4\uFF09\u3002
+      // \u540C\u65F6\u7ED9 lastExpireAt\uFF08\u4E00\u5E74\u5185\u6700\u665A\uFF09\u4E0E longTerm\uFF08\u8D85\u4E00\u5E74 / \u957F\u671F\uFF09\uFF0C\u60AC\u6D6E\u91CC\u4E09\u4E2A\u6570\u5B57\u90FD\u8981\u80FD\u5BF9\u4E0A\uFF0C
+      // \u5426\u5219\u7528\u6237\u53EA\u770B\u5230\u4E00\u4E2A\u300C\u5269 31 \u5929\u300D\uFF0C\u4F1A\u4EE5\u4E3A 22 \u5929\u540E\u90A3 30 \u5206\u4E5F\u80FD\u7528\u3002
       rows.push({
         id: String(a.id || ""),
         label: a.label || a.id,
         remain: remain === null ? null : Math.round(remain * 100) / 100,
-        expireAt: nearest ? nearest.exp : act.end_time || null,
-        days: nearest ? nearest.days : daysFromStr(act.end_time),
-        note: nearest ? nearest.name : String(act.activity_name || ""),
-        packs: groupPacks(packs),
+        expireAt: noBal ? null : nearest ? nearest.exp : act.end_time || null,
+        days: noBal ? null : nearest ? nearest.days : daysFromStr(act.end_time),
+        lastExpireAt: noBal ? null : lastExp || null,
+        lastDays: noBal ? null : lastExp ? daysFromSec(lastExp) : null,
+        longTerm: noBal ? null : Math.round(longTerm * 100) / 100,
+        note: noBal ? "\u65E0\u53EF\u7528\u79EF\u5206" : nearest ? nearest.name : String(act.activity_name || ""),
+        packs: groupPacks(livePacks),
         err: a.error || null
       });
     }
@@ -4157,7 +4602,8 @@ function formatReport(result, balances) {
     for (const w of warns.slice(0, 12)) {
       const remain = w.remain === null ? "?" : w.remain;
       const dateStr = fmtMd(w.exp);
-      const dayStr = w.days === null ? "" : (w.days <= 0 ? "\u4ECA\u5929\u5230\u671F" : w.days + " \u5929\u540E");
+      // \u4E0D\u80FD\u7528\u300Cw.days + \u5929\u540E\u300D\uFF1Adays \u73B0\u5728\u662F\u5C0F\u6570\uFF0C\u76F4\u63A5\u62FC\u4F1A\u51FA\u73B0\u300C14.37 \u5929\u540E\u300D\u8FD9\u79CD\u4E0D\u53EF\u8BFB\u7684\u6587\u6848
+      const dayStr = w.days === null ? "" : (w.days <= 0 ? fmtLeft(w.days) : fmtLeft(w.days) + "\u540E");
       let line = "   \xB7 " + w.platform + " " + w.label + " \u5269\u4F59" + remain + w.unit
         + " \xB7 \u6709" + w.total + w.unit + "\u5C06\u5728" + (dateStr || "?") + "\u5230\u671F"
         + (dayStr ? "\uFF08" + dayStr + "\uFF09" : "");
@@ -4358,14 +4804,19 @@ var PAGE = `<!DOCTYPE html>
   .t-bad{background:var(--bad-bg);color:var(--bad)}
   /* \u88AB\u5C01\u7981\uFF1A\u53EA\u7559\u5907\u6CE8\u6E05\u6670\uFF0C\u5176\u4F59\u5168\u90E8\u6BDB\u73BB\u7483\u6A21\u7CCA\uFF0C\u5E76\u76D6\u4E00\u679A\u7EA2\u7AE0 */
   .list tbody tr.ban{position:relative}
-  .list tbody tr.ban td:not(.labcell):not(.ops){filter:blur(4.2px) saturate(.55);opacity:.4;user-select:none}
+  .list tbody tr.ban td:not(.labcell):not(.ops):not(.gain){filter:blur(4.2px) saturate(.55);opacity:.4;user-select:none}
   /* \u9650\u6D41/\u8017\u5C3D\uFF1A\u6570\u5B57\u5217\u6A21\u7CCA\uFF0C\u4F46\u72B6\u6001\u683C\u4E0E\u64CD\u4F5C\u5217\u4FDD\u6301\u6E05\u6670\uFF0C\u89E3\u9650\u7EA2\u5B57\u548C\u5220\u9664\u952E\u5FC5\u987B\u80FD\u770B\u80FD\u70B9 */
   .list tbody tr.rate{position:relative}
-  .list tbody tr.rate td:not(.labcell):not(.st):not(.ops){filter:blur(4.2px) saturate(.55);opacity:.4;user-select:none}
+  .list tbody tr.rate td:not(.labcell):not(.st):not(.ops):not(.gain){filter:blur(4.2px) saturate(.55);opacity:.4;user-select:none}
+  /* \u300C\u672C\u6B21\u300D\u5217\u6C38\u8FDC\u6E05\u6670\uFF1A\u9650\u6D41/\u5C01\u7981\u4E5F\u8981\u80FD\u770B\u5230\u4ECA\u5929\u5230\u5E95\u52A0\u4E86\u591A\u5C11\u5206 */
+  .list tbody tr.rate td.gain,
+  .list tbody tr.ban td.gain{filter:none;opacity:1;user-select:auto}
   /* \u64CD\u4F5C\u5217\u6C38\u8FDC\u6E05\u6670\u53EF\u70B9\uFF1A\u6A21\u7CCA\u53EA\u662F\u89C6\u89C9\u906E\u853D\uFF0C\u4E0D\u80FD\u628A\u5220\u9664\u6309\u94AE\u4E5F\u4E00\u8D77\u5E9F\u6389 */
   .list tbody tr.ban td.ops,
   .list tbody tr.rate td.ops{filter:none;opacity:1;user-select:auto;position:relative;z-index:5}
-  .banstamp.warn{border-color:var(--warn);color:var(--warn);background:var(--warn-bg);box-shadow:inset 0 0 0 1px rgba(190,124,15,.18);left:76%}
+  /* \u9650\u6D41\u76D6\u7AE0\u538B\u5728\u300C\u672C\u671F / \u4F59\u989D\u300D\u5217\uFF08\u672C\u5C31\u88AB\u6A21\u7CCA\uFF09\uFF0C\u4E0D\u906E\u300C\u672C\u6B21\u300D\u7684 +N */
+  .banstamp.warn{border-color:var(--warn);color:var(--warn);background:var(--warn-bg);box-shadow:inset 0 0 0 1px rgba(190,124,15,.18);
+    left:auto;right:86px;transform:translateY(-50%) rotate(-9deg)}
   .banstamp{position:absolute;left:52%;top:50%;z-index:4;transform:translate(-50%,-50%) rotate(-9deg);
     border:2px solid var(--bad);border-radius:8px;padding:2px 10px 1px;background:var(--bad-bg);
     color:var(--bad);font:700 14px/1.5 var(--mono);letter-spacing:.28em;text-indent:.28em;
@@ -4579,6 +5030,34 @@ var PAGE = `<!DOCTYPE html>
   .tcell .tacct{display:flex;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--dim)}
   .tcell .tacct b{color:var(--txt);font-family:var(--mono);font-variant-numeric:tabular-nums;font-weight:600}
 
+  /* GitHub 更新横幅：固定在视口最顶端，body 让出高度，sticky 的 topbar 跟着下移 */
+  .upd{position:fixed;top:0;left:0;right:0;z-index:60;display:flex;align-items:center;gap:12px;
+       padding:10px 18px;background:linear-gradient(90deg,rgba(13,138,97,.97),rgba(56,110,220,.95));
+       color:#fff;font-size:13px;line-height:1.4;box-shadow:0 10px 26px -14px rgba(15,23,42,.6)}
+  .upd .upd-ic{width:22px;height:22px;border-radius:50%;background:rgba(255,255,255,.22);
+       display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;flex:none}
+  .upd .upd-tx{min-width:0}
+  .upd .upd-tx b{font-weight:700}
+  .upd .upd-meta{margin-left:8px;opacity:.9;font-family:var(--mono);font-size:12px;
+       white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:inline-block;max-width:52vw;vertical-align:bottom}
+  .upd .upd-sp{flex:1}
+  .upd .upd-pull{background:#fff;color:#0d8a61;border:0;padding:7px 15px;border-radius:9px;
+       font-weight:700;font-size:13px;cursor:pointer;white-space:nowrap}
+  .upd .upd-pull:disabled{opacity:.65;cursor:default}
+  .upd .upd-a{color:#fff;text-decoration:underline;opacity:.92;white-space:nowrap}
+  .upd .upd-x{background:transparent;border:0;color:#fff;font-size:20px;line-height:1;
+       cursor:pointer;opacity:.75;padding:0 2px}
+  .upd .upd-x:hover{opacity:1}
+  body.has-upd{padding-top:50px}
+  body.has-upd .topbar{top:50px}
+  @media (max-width:720px){
+    .upd{flex-wrap:wrap;gap:8px;padding:9px 12px}
+    .upd .upd-meta{max-width:100%;display:block;margin:2px 0 0}
+    .upd .upd-sp{display:none}
+    body.has-upd{padding-top:96px}
+    body.has-upd .topbar{top:96px}
+  }
+
 </style>
 </head>
 <body>
@@ -4605,6 +5084,17 @@ var PAGE = `<!DOCTYPE html>
   </div>
 
   <div id="mainView" hidden>
+    <div class="upd" id="updBar" hidden>
+      <span class="upd-ic">↑</span>
+      <div class="upd-tx">
+        <b>GitHub 上有新版本</b>
+        <span class="upd-meta" id="updMeta"></span>
+      </div>
+      <span class="upd-sp"></span>
+      <button class="upd-pull" id="updPull">一键更新</button>
+      <a class="upd-a" id="updLink" href="https://github.com/king78big/workbuddy-checkin-live" target="_blank" rel="noopener noreferrer">看改动</a>
+      <button class="upd-x" id="updClose" title="本次先不看">&times;</button>
+    </div>
     <header class="topbar">
       <div class="brand">
         <span class="mark"><svg viewBox="0 0 24 24"><path d="M4.5 12.6l4.6 4.6L19.5 6.8"/></svg></span>
@@ -4615,6 +5105,7 @@ var PAGE = `<!DOCTYPE html>
       </div>
       <div class="row">
         <span class="chip"><i class="dot"></i>\u4ECA\u65E5\u5DF2\u7B7E <b id="statAll">\u2014</b></span>
+        <span class="chip" id="statGainChip" title="\u4ECA\u5929\u6240\u6709\u5E73\u53F0\u7B7E\u5230\u5B9E\u9645\u5230\u8D26\u7684\u79EF\u5206\u5408\u8BA1" hidden><i class="dot"></i>\u4ECA\u65E5\u83B7\u5F97 <b id="statGain">0</b></span>
         <span class="chip" id="statBan" style="color:var(--bad)" hidden><i class="dot"></i>\u5DF2\u5C01\u7981 <b id="banCnt">0</b></span>
         <a class="gh" href="https://github.com/king78big/workbuddy-checkin-live" target="_blank" rel="noopener noreferrer" title="GitHub \u4ED3\u5E93 \xB7 king78big/workbuddy-checkin-live" aria-label="GitHub \u4ED3\u5E93">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.73.5.9 5.34.9 11.6c0 4.91 3.17 9.07 7.57 10.53.55.1.75-.24.75-.53 0-.26-.01-1.13-.02-2.05-3.08.67-3.73-1.31-3.73-1.31-.5-1.28-1.23-1.62-1.23-1.62-1-.69.08-.67.08-.67 1.11.08 1.7 1.14 1.7 1.14.98 1.69 2.58 1.2 3.21.92.1-.72.39-1.21.7-1.48-2.46-.28-5.05-1.23-5.05-5.48 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.5 10.5 0 0 1 5.56 0c2.11-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.6 5.19-5.07 5.47.4.34.75 1.01.75 2.04 0 1.48-.01 2.68-.01 3.04 0 .29.19.64.76.53 4.4-1.46 7.56-5.62 7.56-10.53C23.1 5.34 18.27.5 12 .5z"/></svg>
@@ -4657,6 +5148,7 @@ var PAGE = `<!DOCTYPE html>
         <div class="col">
           <div class="card actions">
             <button class="pri" data-run="trae">\u7ACB\u5373\u7B7E\u5230</button>
+            <button data-bancheck="trae">\u68C0\u6D4B\u5C01\u7981</button>
             <button data-refresh="trae">\u5237\u65B0</button>
             <div class="err" id="err-trae"></div>
           </div>
@@ -4729,7 +5221,7 @@ var PAGE = `<!DOCTYPE html>
 <script>
 var $ = function(s){ return document.querySelector(s); };
 var PWD_KEY = 'signin-admin-pwd';
-var state = { tok:'', tab:'trae', data:{ trae:null, wb:null } };
+var state = { tok:'', tab:'trae', data:{ trae:null, wb:null }, upd:null };
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
@@ -4745,6 +5237,11 @@ function bjHour(){
 }
 
 function tagTrae(a, now){
+  // 封禁 / 限流 / 耗尽必须排在「已签」之前：签到成功不代表账号还能用
+  if(a.banState==='banned') return '<span class="tag t-bad">\u5DF2\u5C01\u7981</span>';
+  if(banRateActive(a)) return '<span class="tag t-warn">\u9650\u6D41</span>';
+  if(a.banState==='exhausted') return '<span class="tag t-bad">\u989D\u5EA6\u8017\u5C3D</span>';
+  if(a.banState==='restricted') return '<span class="tag t-bad">\u53D7\u9650</span>';
   if(a.signedToday) return '<span class="tag t-ok">\u5DF2\u7B7E</span>';
   if(a.cooldownUntil && a.cooldownUntil > now){
     return '<span class="tag t-warn">\u9650\u6D41 ' + Math.ceil((a.cooldownUntil-now)/60000) + ' \u5206\u949F</span>';
@@ -4755,6 +5252,19 @@ function tagTrae(a, now){
   if(!a.hasKeys) return '<span class="tag t-warn">\u7F3A\u8BBE\u5907\u5BC6\u94A5</span>';
   return '<span class="tag t-idle">\u4ECA\u65E5\u672A\u7B7E</span>';
 }
+function banHintTrae(a){
+  if(banRateActive(a)){
+    if(!a.banResetAt) return '<div class="washint">\u5DF2\u9650\u6D41\uFF0C\u7B49\u5F85\u89E3\u9664</div>';
+    return '<div class="washint">\u9650\u6D41\u81F3 ' + banTimeText(a.banResetAt)
+      + '\uFF08\u7EA6 ' + banLeftText(a.banResetAt) + '\u540E\u89E3\u9650\uFF09</div>';
+  }
+  if(a.banState==='banned') return '<div class="washint">\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A\uFF0C\u5DF2\u88AB\u9650\u5236\u4F7F\u7528\uFF08\u4E0A\u6E38\u98CE\u63A7\uFF09</div>';
+  if(a.banState==='exhausted') return '<div class="washint">\u79EF\u5206\u5DF2\u8017\u5C3D\uFF0C\u8865\u989D\u540E\u624D\u80FD\u7528</div>';
+  if(a.banState==='restricted') return '<div class="washint">\u4E0A\u6E38\u62D2\u7EDD\u8BE5\u8D26\u53F7\u8BF7\u6C42</div>';
+  if(a.banState==='token_dead') return '<div class="washint">\u4EE4\u724C\u5931\u6548\uFF0C\u9700\u91CD\u65B0\u626B\u7801</div>';
+  return '';
+}
+
 function msgTrae(a){
   if(a.signedToday) return a.lastState==='checked' ? (a.lastMsg||'') : '';
   if(a.lastState==='token_dead') return a.lastMsg || '';
@@ -4819,7 +5329,8 @@ function banHintWb(a){
 
 function msgWb(a){
   if(a.banState==='banned') return '\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A\uFF0C\u5DF2\u88AB\u9650\u5236\u4F7F\u7528\uFF08\u4E0A\u6E38\u98CE\u63A7\uFF09';
-  if(a.signedToday) return a.lastState==='checked' ? (a.lastMsg||'') : '';
+  // already\uFF08\u4ECA\u65E5\u5DF2\u7B7E\uFF09\u4E5F\u8981\u628A lastMsg \u900F\u51FA\u6765\uFF1A\u91CC\u9762\u5E26\u7740\u5F53\u65E5\u5B9E\u53D1\u79EF\u5206
+  if(a.signedToday && (a.lastState==='checked' || a.lastState==='already')) return a.lastMsg || '';
   if(a.lastState==='token_dead') return a.lastMsg || '';
   if(a.lastState==='error' && a.ranToday) return a.lastMsg || '';
   return '';
@@ -4864,6 +5375,7 @@ function login(password){
         $('#loginView').hidden = true;
         $('#mainView').hidden = false;
         loadAll();
+        checkUpdate(true);
       });
     })
     .catch(function(e){ setLoginErr(e.message || e); })
@@ -4901,11 +5413,16 @@ function renderTrae(d){
   box.innerHTML = '<table><thead><tr><th>\u5907\u6CE8</th><th>\u72B6\u6001</th><th>\u672C\u6B21</th><th>\u4F59\u989D</th><th>\u4E0A\u6B21\u8FD0\u884C</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgTrae(a);
-        var gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '\u2014';
-        return '<tr>'
-          + '<td class="labcell" data-label="\u5907\u6CE8">' + labCellHtml('trae', a.id, a.label) + '</td>'
+        var gain = (a.signedToday && a.lastCredit!=null) ? '+' + a.lastCredit : '\u2014';
+        var isBanT = a.banState === 'banned';
+        var isRateT = banRateActive(a);
+        var bhT = banHintTrae(a);
+        var stampT = isBanT ? '<span class="banstamp">\u5DF2\u5C01\u7981</span>'
+          : (isRateT ? '<span class="banstamp warn">\u5DF2\u9650\u6D41</span>' : '');
+        return '<tr' + (isBanT ? ' class="ban"' : (isRateT ? ' class="rate"' : '')) + '>'
+          + '<td class="labcell" data-label="\u5907\u6CE8">' + labCellHtml('trae', a.id, a.label) + stampT + '</td>'
           + '<td class="st" data-label="\u72B6\u6001">' + tagTrae(a, now)
-            + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
+            + (bhT || (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '')) + '</td>'
           + '<td class="num" data-label="\u672C\u6B21">' + gain + '</td>'
           + '<td class="num" data-label="\u4F59\u989D">' + fmt(a.credits) + '</td>'
           + '<td class="time" data-label="\u4E0A\u6B21\u8FD0\u884C">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '\u2014') + '</td>'
@@ -4927,11 +5444,11 @@ function renderWb(d){
   state.data.wb = d;
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
-  var banCnt = d.accounts.filter(function(a){ return a.banState === 'banned'; }).length;
+  /* 已封禁计数改由 renderStat 统一统计（含 Trae） */
   var banBox = $('#statBan');
-  if(banBox){ banBox.hidden = banCnt === 0; $('#banCnt').textContent = banCnt; }
+
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">\u8FD8\u6CA1\u6709\u8D26\u53F7\uFF0C\u53F3\u4FA7\u626B\u7801\u6DFB\u52A0</div>'; return; }
-  box.innerHTML = '<table><thead><tr><th>\u5907\u6CE8</th><th>\u72B6\u6001</th><th>\u8FDE\u7B7E / \u4FDD\u53F7</th><th>\u672C\u671F / \u4F59\u989D</th><th>\u4E0A\u6B21\u8FD0\u884C</th><th></th></tr></thead><tbody>'
+  box.innerHTML = '<table><thead><tr><th>\u5907\u6CE8</th><th>\u72B6\u6001</th><th>\u8FDE\u7B7E / \u4FDD\u53F7</th><th>\u672C\u6B21</th><th>\u672C\u671F / \u4F59\u989D</th><th>\u4E0A\u6B21\u8FD0\u884C</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgWb(a);
         var intl = a.region === 'intl';
@@ -4940,6 +5457,12 @@ function renderWb(d){
           : '<span class="rgn" title="\u56FD\u5185\u7248 copilot.tencent.com">\u56FD\u5185\u7248</span>';
         // \u56FD\u9645\u7248\u6CA1\u6709\u8FDE\u7B7E\u6D3B\u52A8\uFF0C\u5217\u610F\u4E49\u6539\u4E3A\u300C\u5DF2\u4FDD\u53F7\u5929\u6570 / \u4F59\u989D\u300D\uFF1B\u8FDE\u7B7E\u5929\u6570\u53D6 growth streak days\uFF0C\u56FD\u5185\u53D6\u7B7E\u5230 streak_days
         var c3 = (a.streak==null ? '\u2014' : a.streak + ' \u5929');
+        // \u672C\u6B21\u83B7\u5F97\uFF1Aintl \u53EA\u4FDD\u53F7\u4E0D\u53D1\u79EF\u5206\uFF0C\u56FD\u5185\u53D6 lastCredit\uFF08\u5DF2\u7B7E\u4E5F\u4F1A\u56DE\u586B today_credit\uFF09\u3002
+        // \u5FC5\u987B\u9501\u5728\u300C\u4ECA\u5929\u786E\u5B9E\u7B7E\u8FC7\u300D\uFF1A\u5426\u5219\u8DE8\u5929\u540E lastCredit \u8FD8\u662F\u6628\u5929\u7684\u503C\uFF0C
+        // \u4F1A\u628A\u6628\u5929\u7684 +100 \u4F2A\u9020\u6210\u4ECA\u5929\u7684\u589E\u91CF\u3002
+        var cGain = (!a.signedToday || intl)
+          ? '\u2014'
+          : (a.lastCredit == null ? '\u2014' : '+' + fmt(a.lastCredit));
         var c4 = intl
           ? (a.total==null ? '\u2014' : fmt(a.total) + (a.plan ? '<div class="hint">' + esc(a.plan) + '</div>' : ''))
           : fmt(a.total);
@@ -4953,6 +5476,7 @@ function renderWb(d){
           + '<td class="st" data-label="\u72B6\u6001">' + tagWb(a)
             + (bh || (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '')) + '</td>'
           + '<td class="num" data-label="' + (intl ? '\u4FDD\u53F7' : '\u8FDE\u7B7E') + '">' + c3 + '</td>'
+          + '<td class="num gain" data-label="\u672C\u6B21">' + cGain + '</td>'
           + '<td class="num" data-label="' + (intl ? '\u4F59\u989D' : '\u672C\u671F') + '">' + c4 + '</td>'
           + '<td class="time" data-label="\u4E0A\u6B21\u8FD0\u884C">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '\u2014') + '</td>'
           + '<td class="ops" data-label="\u64CD\u4F5C"><button data-del="wb|' + esc(a.id) + '">\u5220\u9664</button></td>'
@@ -5048,6 +5572,29 @@ function renderStat(){
     return a.signedToday === true || (state.today && a.lastOkDate === state.today);
   }).length;
   $('#statAll').textContent = signed + ' / ' + all.length;
+  // 顶部「已封禁」要把两个平台一起算：renderWb 不再独占这个计数
+  var banCntAll = all.filter(function(a){ return a.banState === 'banned'; }).length;
+  var banBoxAll = $('#statBan');
+  if(banBoxAll){
+    banBoxAll.hidden = banCntAll === 0;
+    var bcEl = $('#banCnt');
+    if(bcEl) bcEl.textContent = banCntAll;
+  }
+  // \u4ECA\u65E5\u83B7\u5F97\uFF1A\u53EA\u7D2F\u52A0\u300C\u4ECA\u5929\u786E\u5B9E\u7B7E\u5230\u300D\u7684\u8D26\u53F7\uFF0ClastCredit \u662F\u4E0A\u6B21\u7B7E\u5230\u5FEB\u7167\uFF0C
+  // \u4E0D\u9501\u65E5\u671F\u4F1A\u628A\u6628\u5929\u7684\u589E\u91CF\u53CD\u590D\u6EDA\u8FDB\u4ECA\u5929\u3002
+  var gain = 0, hasGain = false;
+  all.forEach(function(a){
+    var st = a.signedToday === true || (state.today && a.lastOkDate === state.today);
+    if(!st || a.region === 'intl') return;
+    if(typeof a.lastCredit !== 'number') return;
+    gain += a.lastCredit; hasGain = true;
+  });
+  var chipG = $('#statGainChip');
+  if(chipG){
+    chipG.hidden = !hasGain;
+    var el = $('#statGain');
+    if(el) el.textContent = '+' + (Math.round(gain*100)/100);
+  }
   scheduleTrend();
 }
 
@@ -5058,6 +5605,7 @@ var API_URL = {
   run:   { trae:'/trae/api/run?force=1', wb:'/wb/api/run?force=1' },
   rename:{ trae:'/trae/api/rename', wb:'/wb/api/rename' },
   remove:{ trae:'/trae/api/accounts/remove', wb:'/wb/api/remove' },
+  bancheck:{ trae:'/trae/api/bancheck', wb:'/api/bancheck' },
   name:  { trae:'Trae', wb:'WorkBuddy' }
 };
 
@@ -5074,6 +5622,74 @@ function load(p){
 
 function loadAll(){
   return Promise.all([load('trae'), load('wb')]);
+}
+
+/* ---------------- GitHub 更新巡查 / 一键更新 ---------------- */
+
+var UPD_HIDE_KEY = 'upd:hide';
+
+// 拉一次远端状态。失败静默：横幅是附加信息，不能因为它让控制台报错。
+function checkUpdate(silent){
+  return api('/api/update/check')
+    .then(function(d){ renderUpdate(d); return d; })
+    .catch(function(e){ if(!silent) console.warn('update check failed', e); return null; });
+}
+
+function renderUpdate(d){
+  var bar = $('#updBar');
+  if(!bar) return;
+  state.upd = d || null;
+  if(!d || !d.hasUpdate){
+    bar.hidden = true;
+    document.body.classList.remove('has-upd');
+    return;
+  }
+  // 用户点过「本次先不看」就按 blob 记一次，代码再变会重新提示
+  var hiddenKey = localStorage.getItem(UPD_HIDE_KEY) || '';
+  if(hiddenKey && hiddenKey === String(d.remoteBlob || '')){
+    bar.hidden = true;
+    document.body.classList.remove('has-upd');
+    return;
+  }
+  var meta = [];
+  if(d.remoteDate){
+    var t = new Date(d.remoteDate);
+    if(!isNaN(t.getTime())){
+      var p2 = function(n){ return (n<10?'0':'')+n; };
+      meta.push(t.getFullYear() + '-' + p2(t.getMonth()+1) + '-' + p2(t.getDate()) + ' ' + p2(t.getHours()) + ':' + p2(t.getMinutes()));
+    }
+  }
+  if(d.remoteMsg) meta.push(d.remoteMsg);
+  $('#updMeta').textContent = meta.join(' \xB7 ');
+  if(d.remoteUrl) $('#updLink').href = d.remoteUrl;
+  bar.hidden = false;
+  document.body.classList.add('has-upd');
+}
+
+function bindUpdateUI(){
+  var pull = $('#updPull'), close = $('#updClose');
+  if(close) close.addEventListener('click', function(){
+    var d = state.upd || {};
+    localStorage.setItem(UPD_HIDE_KEY, String(d.remoteBlob || '1'));
+    renderUpdate(null);
+  });
+  if(!pull) return;
+  pull.addEventListener('click', function(){
+    var old = pull.textContent;
+    pull.disabled = true;
+    pull.textContent = '\u66F4\u65B0\u4E2D\u2026';
+    api('/api/update/pull', { method:'POST', body:'{}' })
+      .then(function(d){
+        if(!d || !d.ok) throw new Error((d && d.error) || '\u66F4\u65B0\u5931\u8D25');
+        pull.textContent = '\u5DF2\u66F4\u65B0\uFF0C\u5237\u65B0\u4E2D\u2026';
+        setTimeout(function(){ location.reload(); }, 900);
+      })
+      .catch(function(e){
+        pull.disabled = false;
+        pull.textContent = old;
+        alert('\u4E00\u952E\u66F4\u65B0\u5931\u8D25\uFF1A' + (e && e.message || e) + '\\n\u53EF\u4EE5\u5230 GitHub \u4ED3\u5E93\u624B\u52A8\u62C9\u53D6\u6700\u65B0 worker.js \u540E\u91CD\u65B0\u90E8\u7F72\u3002');
+      });
+  });
 }
 
 function runOne(p){
@@ -5298,6 +5914,23 @@ function renderTrend(d){
 
 var BAL_NAME = { trae:'Trae', wb:'WorkBuddy' };
 
+// \u9875\u9762\u4FA7\u7684\u5269\u4F59\u65F6\u95F4\u683C\u5F0F\u5316\u3002
+// worker \u4FA7\u4E5F\u6709\u4E00\u4EFD fmtLeft\uFF08\u901A\u77E5\u6587\u672C\u7528\uFF09\uFF0C\u4F46\u90A3\u4E2A\u5728\u6A21\u5757\u4F5C\u7528\u57DF\uFF0C
+// \u8FD9\u91CC\u662F\u6D4F\u89C8\u5668\u91CC\u6267\u884C\u7684\u811A\u672C\uFF0C\u5FC5\u987B\u81EA\u5DF1\u5B9A\u4E49\u4E00\u4EFD\u3002\u4E24\u8FB9\u884C\u4E3A\u5FC5\u987B\u4E00\u81F4\u3002
+function fmtLeft(days){
+  if(typeof days !== 'number' || !isFinite(days)) return '';
+  if(days <= 0) return '\u5DF2\u8FC7\u671F';
+  if(days > 365) return '\u957F\u671F';
+  var totalMin = Math.floor(days * 1440);
+  var d = Math.floor(totalMin / 1440);
+  var h = Math.floor((totalMin % 1440) / 60);
+  var m = totalMin % 60;
+  if(d >= 1) return h ? (d + ' \u5929 ' + h + ' \u5C0F\u65F6') : (d + ' \u5929');
+  if(h >= 1) return m ? (h + ' \u5C0F\u65F6 ' + m + ' \u5206') : (h + ' \u5C0F\u65F6');
+  if(m >= 1) return m + ' \u5206\u949F';
+  return '\u5373\u5C06\u5230\u671F';
+}
+
 function balNum(v){
   // \u975E\u6570\u5B57\u4E0D\u80FD\u539F\u6837\u900F\u4F20\uFF1A\u63A5\u53E3\u4E00\u65E6\u8FD4\u56DE\u5B57\u7B26\u4E32\uFF0C
   // \u5C31\u4F1A\u628A HTML \u6CE8\u5165\u5E26\u8FDB\u9875\u9762\uFF08\u8D26\u53F7\u540D\u8D70\u4E86 esc\uFF0C\u4F59\u989D\u6CA1\u8D70\uFF09\u3002
@@ -5311,17 +5944,43 @@ function balDate(r){
   if(typeof r.expireAt === 'number'){
     var d = new Date(r.expireAt);
     var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
-    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
+    // \u5230\u671F\u65F6\u95F4\u8981\u5E26\u65F6\u5206\uFF1A\u53EA\u7ED9\u65E5\u671F\u65F6\uFF0C\u7528\u6237\u5F88\u96BE\u5224\u65AD\u300C\u4ECA\u5929\u5230\u671F\u300D\u5230\u5E95\u662F\u4ECA\u5929\u51E0\u70B9\uFF0C
+    // \u800C\u771F\u6B63\u5F71\u54CD\u53EF\u7528\u6027\u7684\u5C31\u662F\u90A3\u4E2A\u65F6\u5206\u3002
+    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
   }
-  return String(r.expireAt).slice(0, 10);
+  return String(r.expireAt).slice(0, 16);
 }
 
-function balExpText(r){
-  if(typeof r.days === 'number'){
-    if(r.days < 0) return ['\u5DF2\u8FC7\u671F', ' bad'];
-    if(r.days > 365) return ['\u957F\u671F', ''];
-    return ['\u5269 ' + r.days + ' \u5929', r.days <= 15 ? ' warn' : ''];
+// \u4E3B\u663E\u793A\u7684\u300C\u5269\u4F59 N \u5929\u300D= \u6700\u65E9\u4E00\u6279\u8FD8\u6709\u4F59\u989D\u7684\u5305\u5230\u671F\uFF08\u5C31\u662F\u771F\u6B63\u5F00\u59CB\u6389\u79EF\u5206\u7684\u90A3\u5929\uFF09\uFF1B
+// \u4E00\u5E74\u5185\u6700\u665A\u4E00\u6279\u5355\u72EC\u5B58\u5728 lastExpireAt\uFF0C\u60AC\u6D6E\u91CC\u7ED9\u51FA\uFF0C\u5426\u5219\u7528\u6237\u4F1A\u4EE5\u4E3A\u4E00\u4E2A\u6708\u540E\u5230\u671F\u7684\u4F59\u989D\u4E0B\u5468\u5C31\u6CA1\u4E86\u3002
+function balLastDate(r){
+  var v = r && r.lastExpireAt;
+  if(!v) return '';
+  if(typeof v === 'number'){
+    var d = new Date(v);
+    var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
+    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
   }
+  return String(v).slice(0, 16);
+}
+
+// \u4E00\u4E2A\u8D26\u53F7\u7684\u79EF\u5206\u5F80\u5F80\u5206\u51E0\u6279\u5230\u671F\uFF0C\u5355\u5199\u300C\u5269 7 \u5929\u300D\u4F1A\u8BA9\u4EBA\u4EE5\u4E3A\u5168\u90E8\u4F59\u989D 7 \u5929\u540E\u6CA1\uFF0C
+// \u5355\u5199\u300C\u5269 31 \u5929\u300D\u53C8\u4F1A\u8BA9\u4EBA\u4EE5\u4E3A\u4E0B\u5468\u4E0D\u4F1A\u6389\u79EF\u5206\u3002\u6709\u4E24\u6279\u4EE5\u4E0A\u5C31\u5199\u6210\u533A\u95F4\uFF0C\u4E24\u5934\u90FD\u4E0D\u9A97\u4EBA\u3002
+// \u65F6\u95F4\u5FC5\u987B\u662F\u771F\u5B9E\u5269\u4F59\uFF08\u5929+\u5C0F\u65F6\uFF09\uFF0C\u4E0D\u80FD\u518D\u53D6\u6574\u6210\u6574\u5929\uFF1A
+// \u539F\u6765 Math.ceil \u628A 14.37 \u5929\u8BF4\u6210\u300C\u5269 15 \u5929\u300D\uFF0C\u7528\u6237\u6309 15 \u5929\u6392\u8BA1\u5212\uFF0C\u7B2C 15 \u5929\u4E00\u65E9\u79EF\u5206\u5C31\u6CA1\u4E86\u3002
+function balExpText(r){
+  var d = (typeof r.days === 'number' && isFinite(r.days)) ? r.days : null;
+  var ld = (typeof r.lastDays === 'number' && isFinite(r.lastDays)) ? r.lastDays : null;
+  if(d !== null && d <= 0) return ['\u5DF2\u8FC7\u671F', ' bad'];
+  if(d !== null && d > 365) return ['\u957F\u671F', ''];
+  var txt = fmtLeft(d !== null ? d : null);
+  var tier = '';
+  if(d !== null && d <= 3) tier = ' bad';
+  else if(d !== null && d <= 15) tier = ' warn';
+  if(d !== null && ld !== null && ld > d + 0.05 && ld <= 365){
+    return [txt + '\u2192' + fmtLeft(ld), tier];
+  }
+  if(txt) return [txt, tier];
   if(r.expireAt) return [String(r.expireAt).slice(5,10) + ' \u5230\u671F', ''];
   return ['\u2014', ''];
 }
@@ -5416,20 +6075,22 @@ function renderExpiry(d){
   h += '<div class="exp-lines">';
   packs.slice(0, 14).forEach(function(x){
     var tier = "t-gray", whenTxt = "";
-    if(x.days < 0){
+    // days \u73B0\u5728\u662F\u5E26\u5C0F\u6570\u7684\u771F\u5B9E\u5929\u6570\uFF0C\u5206\u6863\u5FC5\u987B\u7528\u9608\u503C\u5224\u65AD\uFF0C
+    // \u4E0D\u80FD\u518D\u7528 x.days === 0\uFF08\u5C0F\u6570\u5929\u6C38\u8FDC\u78B0\u4E0D\u5230 0\uFF09\uFF0C\u5426\u5219\u300C\u4ECA\u5929\u5230\u671F\u300D\u6C38\u8FDC\u4E0D\u4F1A\u51FA\u73B0\u3002
+    if(x.days <= 0){
       tier = "t-red";
-      whenTxt = "\u5DF2\u8FC7\u671F " + Math.abs(x.days) + " \u5929";
-    } else if(x.days === 0){
+      whenTxt = "\u5DF2\u8FC7\u671F";
+    } else if(x.days < 1){
       tier = "t-red";
-      whenTxt = "\u4ECA\u5929\u5230\u671F";
+      whenTxt = fmtLeft(x.days) + "\u540E\u5230\u671F";
     } else if(x.days <= EXPIRY_URGENT_DAYS){
       tier = "t-red";
-      whenTxt = x.days + " \u5929\u540E\u5230\u671F";
+      whenTxt = fmtLeft(x.days) + "\u540E\u5230\u671F";
     } else if(x.days <= EXPIRY_SOON_DAYS){
       tier = "t-orange";
-      whenTxt = x.days + " \u5929\u540E\u5230\u671F";
+      whenTxt = fmtLeft(x.days) + "\u540E\u5230\u671F";
     } else {
-      whenTxt = x.days + " \u5929\u540E\u5230\u671F";
+      whenTxt = fmtLeft(x.days) + "\u540E\u5230\u671F";
     }
     var ds = fmtMdLocal(x.exp);
     h += '<div class="exp-pk ' + tier + '">';
@@ -5495,10 +6156,18 @@ function renderBal(d){
     var isRemain = (typeof r.remain === 'number' && r.remain !== null);
     var val = isRemain ? r.remain : (typeof r.total === 'number' ? r.total : null);
     var ex = balExpText(r);
+    // \u884C\u5185\u5C31\u8981\u80FD\u770B\u51FA\u300C\u6709\u4E00\u90E8\u5206\u662F\u957F\u671F\u7684\u300D\uFF0C\u5426\u5219\u5269 31 \u5929\u4E00\u62B9\u771F\u7684\u5C31\u50CF\u5168\u90E8\u79EF\u5206 31 \u5929\u540E\u4F5C\u5E9F\u3002
+    if(r.longTerm > 0){
+      ex = [ex[0] + ' \xB7 \u957F\u671F ' + balNum(r.longTerm), ex[1]];
+    }
+    var expTip = (r.note ? r.note + ' \xB7 ' : '')
+      + (balDate(r) ? '\u6700\u65E9\u4E00\u6279 ' + balDate(r) + ' \u5230\u671F' : '\u65E0\u5230\u671F\u4FE1\u606F')
+      + (balLastDate(r) && balLastDate(r) !== balDate(r) ? '\uFF1B\u4E00\u5E74\u5185\u6700\u665A ' + balLastDate(r) : '')
+      + (r.longTerm > 0 ? '\uFF1B\u957F\u671F\u4E0D\u5230\u671F ' + balNum(r.longTerm) : '');
     var packHtml = '';
     (r.packs || []).forEach(function(p){
       if(!p || typeof p !== 'object') return;
-      var pd = (p.days === null || p.days === undefined) ? '' : (p.days < 0 ? '\u5DF2\u8FC7\u671F' : (p.days > 365 ? '\u957F\u671F' : p.days + ' \u5929'));
+      var pd = (typeof p.days === 'number' && isFinite(p.days)) ? fmtLeft(p.days) : '';
       packHtml += '<div class="bal-pack"><span>' + esc(p.name || '\u79EF\u5206\u5305') + '</span><b>' + esc(balNum(p.left)) + '</b><span>' + pd + '</span></div>';
     });
     var det = packHtml ? '<div class="bal-det" hidden>' + packHtml + '</div>' : '';
@@ -5508,7 +6177,7 @@ function renderBal(d){
       + '<span class="bal-nm" title="' + esc(r.label || '') + '">' + esc(r.label || '') + '</span>'
       + '<span class="bal-rt">' + (val === null ? '\u2014' : esc(balNum(val)))
       + (val === null ? '' : '<small>\u5269\u4F59</small>') + '</span>'
-      + '<span class="bal-ex' + ex[1] + '" title="' + esc((r.note ? r.note + ' \xB7 ' : '') + (balDate(r) ? balDate(r) + ' \u5230\u671F' : '\u65E0\u5230\u671F\u4FE1\u606F')) + '">' + ex[0] + '</span>'
+      + '<span class="bal-ex' + ex[1] + '" title="' + esc(expTip) + '">' + ex[0] + '</span>'
       + '</div>' + det + '</div>';
   });
   list.innerHTML = html;
@@ -6068,7 +6737,7 @@ function banCheck(p){
   if(err) err.textContent = '';
   if(btn){ btn.dataset.txt = btn.textContent; btn.disabled = true; btn.textContent = '\u68C0\u6D4B\u4E2D\u2026'; }
   function done(){ if(btn){ btn.disabled = false; btn.textContent = btn.dataset.txt || '\u68C0\u6D4B\u5C01\u7981'; } }
-  api('/api/bancheck', { method:'POST' }).then(function(){
+  api((API_URL.bancheck && API_URL.bancheck[p]) || '/api/bancheck', { method:'POST' }).then(function(){
     done();
     return loadAll();
   }).catch(function(e){
@@ -6096,6 +6765,7 @@ setInterval(function(){
 
 var saved = localStorage.getItem(PWD_KEY);
 if(saved) login(saved);
+bindUpdateUI();
 <\/script>
 
   <!-- \u5BFC\u51FA\u8D26\u53F7 -->
@@ -6299,6 +6969,7 @@ var worker_default = {
         ctx.waitUntil(selfCall(env, url.origin, "/api/snapshot", {}).catch(() => null));
         // 签到完顺手排一次封禁：每个账号一次独立调用，不占本次配额
         ctx.waitUntil(selfCall(env, url.origin, "/api/bancheck", {}).catch(() => null));
+        ctx.waitUntil(selfCall(env, url.origin, "/trae/api/bancheck", {}).catch(() => null));
         return json(allRun);
       }
       if (path === "/api/bancheck" && method === "POST") {
@@ -6369,6 +7040,19 @@ var worker_default = {
         const bal = await balancesOf(env);
         if (env.KV) ctx.waitUntil(env.KV.put("bal:cache", JSON.stringify(bal)).catch(() => null));
         return json(bal);
+      }
+      if (path === "/api/update/check" && method === "GET") {
+        const auth = requireAdmin(request, env);
+        if (!auth.ok) return auth.res;
+        const force = url.searchParams.get("force") === "1";
+        const r = await checkUpdate(env, force);
+        return json(r);
+      }
+      if (path === "/api/update/pull" && method === "POST") {
+        const auth = requireAdmin(request, env);
+        if (!auth.ok) return auth.res;
+        const r = await pullUpdate(env);
+        return json(r, r.ok ? 200 : 500);
       }
       if (path === "/api/history" && method === "GET") {
         const auth = requireAdmin(request, env);
@@ -6523,6 +7207,221 @@ async function dispatchGithub(env) {
 }
 __name(dispatchGithub, "dispatchGithub");
 __name2(dispatchGithub, "dispatchGithub");
+
+/* ==================== GitHub 版本巡查 / 一键更新 ====================
+ * 更新源是项目自己的代码仓库（worker.js 在根目录），不是签到 Actions 仓库。
+ * 判断「有没有更新」不能只比 BUILD 字符串——版本号常常忘了改。
+ * 用 worker.js 的 git blob sha 比：GitHub contents API 返回的 sha 就是 blob sha，
+ * 本地部署时算出同一个值写进 KV。只有 worker.js 这个文件真的变了才提示，
+ * 仓库里改 README 或别的文件不会误报。
+ */
+var UPDATE_REPO_FALLBACK = "king78big/workbuddy-checkin-live";
+var UPDATE_BRANCH_FALLBACK = "main";
+var UPDATE_CACHE_MS = 6e5;
+var UPD_DEPLOYED_KEY = "upd:deployed";
+
+function updRepo(env) {
+  return String((env && env.UPDATE_REPO) || UPDATE_REPO_FALLBACK).trim();
+}
+function updBranch(env) {
+  return String((env && env.UPDATE_BRANCH) || UPDATE_BRANCH_FALLBACK).trim();
+}
+__name(updRepo, "updRepo");
+__name(updBranch, "updBranch");
+
+// git 的 blob 哈希 = sha1("blob <字节数>\0" + 内容)。GitHub contents API 的 sha 正是它。
+async function gitBlobSha(text) {
+  const enc = new TextEncoder();
+  const body = enc.encode(text);
+  const head = enc.encode("blob " + body.length + "\0");
+  const buf = new Uint8Array(head.length + body.length);
+  buf.set(head, 0);
+  buf.set(body, head.length);
+  const d = await crypto.subtle.digest("SHA-1", buf);
+  return Array.from(new Uint8Array(d)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+__name(gitBlobSha, "gitBlobSha");
+__name2(gitBlobSha, "gitBlobSha");
+
+async function ghJson(url, env, timeout = 12e3) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  try {
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "workbuddy-checkin-worker"
+    };
+    // 公开仓库不强制要 token；带上 token 只是把限额从 60/小时 提到 5000/小时
+    if (env && env.GH_PAT) headers.Authorization = `Bearer ${env.GH_PAT}`;
+    const res = await fetch(url, { headers, signal: ctrl.signal });
+    const text = await res.text();
+    let json3 = null;
+    try {
+      json3 = JSON.parse(text);
+    } catch {
+    }
+    return { status: res.status, json: json3, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+__name(ghJson, "ghJson");
+__name2(ghJson, "ghJson");
+
+// 远端 worker.js 的 blob sha + 最近一次提交信息（提交信息只用来给横幅配一句说明）
+async function remoteFile(env) {
+  const repo = updRepo(env);
+  const branch = updBranch(env);
+  const f = await ghJson(`https://api.github.com/repos/${repo}/contents/worker.js?ref=${encodeURIComponent(branch)}`, env);
+  if (f.status !== 200 || !f.json || !f.json.sha) {
+    return { err: "contents HTTP " + f.status + " " + String(f.text || "").slice(0, 120) };
+  }
+  const out = {
+    blob: String(f.json.sha),
+    size: Number(f.json.size) || 0,
+    date: "",
+    msg: "",
+    url: String(f.json.html_url || "")
+  };
+  const cm = await ghJson(`https://api.github.com/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&path=worker.js&per_page=1`, env);
+  if (cm.status === 200 && Array.isArray(cm.json) && cm.json.length) {
+    const head = cm.json[0];
+    out.date = String(head.commit?.author?.date || "");
+    out.msg = String((head.commit?.message || "").split("\n")[0]).slice(0, 140);
+    if (head.html_url) out.url = String(head.html_url);
+  }
+  return out;
+}
+__name(remoteFile, "remoteFile");
+__name2(remoteFile, "remoteFile");
+
+async function deployedBlob(env) {
+  if (env.KV) {
+    try {
+      const raw = await env.KV.get(UPD_DEPLOYED_KEY);
+      if (raw) {
+        const j = JSON.parse(raw);
+        if (j && j.blob) return String(j.blob);
+      }
+    } catch {
+    }
+  }
+  return "";
+}
+__name(deployedBlob, "deployedBlob");
+__name2(deployedBlob, "deployedBlob");
+
+// 查远端 worker.js 的 blob sha，和「线上这份代码的 blob sha」比。
+// 结果写 KV 缓存，避免每次打开页面都打 GitHub。
+async function checkUpdate(env, force) {
+  const repo = updRepo(env);
+  const branch = updBranch(env);
+  const cacheKey = "upd:check:" + repo + "@" + branch;
+  if (env.KV && !force) {
+    try {
+      const raw = await env.KV.get(cacheKey);
+      if (raw) {
+        const c = JSON.parse(raw);
+        if (c && c.at && Date.now() - c.at < UPDATE_CACHE_MS) return c;
+      }
+    } catch {
+    }
+  }
+  const out = {
+    at: Date.now(),
+    repo,
+    branch,
+    localVersion: BUILD,
+    localBlob: await deployedBlob(env),
+    remoteBlob: "",
+    remoteSize: 0,
+    remoteDate: "",
+    remoteMsg: "",
+    remoteUrl: "",
+    hasUpdate: false,
+    reason: "",
+    err: null
+  };
+  try {
+    const rf = await remoteFile(env);
+    if (rf.err) {
+      out.err = rf.err;
+      return out;
+    }
+    out.remoteBlob = rf.blob;
+    out.remoteSize = rf.size;
+    out.remoteDate = rf.date;
+    out.remoteMsg = rf.msg;
+    out.remoteUrl = rf.url;
+    if (out.localBlob) {
+      out.hasUpdate = out.localBlob !== rf.blob;
+      out.reason = out.hasUpdate ? "GitHub 上的 worker.js 与线上不同" : "已是最新";
+    } else {
+      // 没有部署记录：退化成「远端 BUILD 与本地不同就算有更新」
+      const rawUrl = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/worker.js`;
+      const r = await fetch(rawUrl, { headers: { "User-Agent": "workbuddy-checkin-worker" } });
+      const txt = await r.text();
+      const m = txt.match(/var BUILD = "([^"]+)"/);
+      out.remoteVersion = m ? m[1] : "";
+      out.hasUpdate = !!out.remoteVersion && out.remoteVersion !== BUILD;
+      out.reason = out.hasUpdate ? `BUILD ${BUILD} → ${out.remoteVersion}` : "已是最新";
+    }
+  } catch (e) {
+    out.err = String((e && e.message) || e).slice(0, 200);
+  }
+  if (env.KV) env.KV.put(cacheKey, JSON.stringify(out)).catch(() => null);
+  return out;
+}
+__name(checkUpdate, "checkUpdate");
+__name2(checkUpdate, "checkUpdate");
+
+// 一键更新：Worker 运行时不能改自己的代码，唯一可靠的自更新路径是
+// 「从 GitHub 拉最新 worker.js → 用 Cloudflare API 覆盖自己」。
+// 走 /content 端点：只换代码，线上全部绑定原样保留（实测 18 个绑定一个不少）。
+// 需要 CF_API_TOKEN（Workers 脚本:编辑）+ CF_ACCOUNT_ID。
+async function pullUpdate(env) {
+  const repo = updRepo(env);
+  const branch = updBranch(env);
+  const token = String(env.CF_API_TOKEN || "");
+  const account = String(env.CF_ACCOUNT_ID || "");
+  const script = String(env.CF_SCRIPT_NAME || "workbuddy-checkin");
+  if (!token || !account) {
+    return { ok: false, error: "缺少 CF_API_TOKEN / CF_ACCOUNT_ID 绑定，无法自更新" };
+  }
+  const rf = await remoteFile(env);
+  if (rf.err) return { ok: false, error: "查 GitHub 失败：" + rf.err };
+  const rawUrl = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/worker.js`;
+  const r = await fetch(rawUrl, { headers: { "User-Agent": "workbuddy-checkin-worker" } });
+  if (r.status !== 200) {
+    return { ok: false, error: "拉取 worker.js 失败 HTTP " + r.status };
+  }
+  const code = await r.text();
+  if (!code || code.length < 10000 || !/var BUILD = "/.test(code)) {
+    return { ok: false, error: "拉到的内容不像 worker.js（" + code.length + " 字节）" };
+  }
+  const blob = await gitBlobSha(code);
+  const api = "https://api.cloudflare.com/client/v4";
+  const fd = new FormData();
+  fd.set("metadata", new Blob([JSON.stringify({ main_module: "worker.js" })], { type: "application/json" }), "metadata.json");
+  fd.set("worker.js", new Blob([code], { type: "application/javascript+module" }), "worker.js");
+  const put = await fetch(`${api}/accounts/${account}/workers/scripts/${script}/content`, {
+    method: "PUT",
+    headers: { Authorization: "Bearer " + token },
+    body: fd
+  });
+  const pt = await put.text();
+  if (put.status !== 200) {
+    return { ok: false, error: "部署失败 HTTP " + put.status + " " + pt.slice(0, 200) };
+  }
+  const nb = /var BUILD = "([^"]+)"/.exec(code);
+  if (env.KV) {
+    await env.KV.put(UPD_DEPLOYED_KEY, JSON.stringify({ blob, at: Date.now(), by: "one-click" })).catch(() => null);
+    await env.KV.delete("upd:check:" + repo + "@" + branch).catch(() => null);
+  }
+  return { ok: true, version: nb ? nb[1] : "", blob, bytes: code.length, at: Date.now() };
+}
+__name(pullUpdate, "pullUpdate");
+__name2(pullUpdate, "pullUpdate");
 var index_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
