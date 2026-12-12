@@ -830,12 +830,16 @@ var Trae = (() => {
         a.banCode = v.code || null;
         a.banCheckedAt = Date.now();
         a.banResetAt = v.resetAt || null;
+        // 探测轨迹留在账号上：出问题时能直接看到「哪个 function 回了哪个 code」，
+        // 不用再让用户复现一次。
+        if (Array.isArray(v.probe)) a.banProbe = v.probe.slice(0, 4);
         if (typeof v.credits === "number") a.credits = Math.round(v.credits * 100) / 100;
         await putAccount(env, a);
         row.banState = v.state;
         row.banMsg = a.banMsg;
         row.banCode = a.banCode;
         row.banResetAt = a.banResetAt;
+        row.banProbe = a.banProbe || null;
         row.credits = a.credits == null ? null : a.credits;
       } catch (e) {
         const msg = String((e && e.message) || e).slice(0, 160);
@@ -845,10 +849,12 @@ var Trae = (() => {
         a.banMsg = msg;
         a.banCheckedAt = Date.now();
         a.banResetAt = null;
+        a.banProbe = null;
         await putAccount(env, a).catch(() => null);
         row.banState = a.banState;
         row.banMsg = msg;
         row.banResetAt = null;
+        row.banProbe = null;
       }
       out.push(row);
     }
@@ -1190,7 +1196,10 @@ var Trae = (() => {
         banMsg: banEffState(a) === "banned" ? "\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A\uFF0C\u5DF2\u88AB\u9650\u5236\u4F7F\u7528\uFF08\u4E0A\u6E38\u98CE\u63A7\uFF09" : (banEffState(a) === "" ? "" : (a.banMsg || "")),
         banCode: banEffState(a) === "" ? null : (a.banCode == null ? null : a.banCode),
         banResetAt: banEffState(a) === "rate" ? (a.banResetAt || null) : null,
-        banCheckedAt: banEffState(a) === "" ? null : (a.banCheckedAt || null),
+        // 检测时间始终下发（不随 banState 清空而消失）：前端要能显示「上次检测 N 分钟前」，
+        // 用户才分得清「真的正常」和「根本没检测过」。
+        banCheckedAt: a.banCheckedAt || null,
+        banProbe: Array.isArray(a.banProbe) ? a.banProbe : null,
         hasKeys: !!(a.privateKeyPem && a.publicKeyPem),
         hasDevice: !!String(a.deviceId || "").trim(),
         // 鏈嶅姟绔綋鍦哄垽瀹氾紝閬垮厤鍓嶇鎷垮巻鍙茬姸鎬佽法澶╂畫鐣?
@@ -3360,7 +3369,8 @@ var WorkBuddy = (() => {
         banMsg: banStateEff === "banned" ? "\u8D26\u53F7\u5B58\u5728\u5F02\u5E38\u884C\u4E3A\uFF0C\u5DF2\u88AB\u9650\u5236\u4F7F\u7528\uFF08\u4E0A\u6E38\u98CE\u63A7\uFF09" : banStateEff === "" ? "" : (a.banMsg || ""),
         banCode: banStateEff === "" ? null : (a.banCode ?? null),
         banResetAt: banStateEff === "rate" ? (a.banResetAt || null) : null,
-        banCheckedAt: banStateEff === "" ? null : (a.banCheckedAt || null)
+        banCheckedAt: a.banCheckedAt || null,
+        banProbe: Array.isArray(a.banProbe) ? a.banProbe : null
         // \u6C38\u8FDC\u4E0D\u8FD4\u56DE\u4EE4\u724C\uFF0C\u8FDE\u6307\u7EB9\u90FD\u4E0D\u7ED9
       });
     }
@@ -5333,6 +5343,17 @@ function tagTrae(a, now){
   if(!a.banState || a.banState==='unknown') return '<span class="tag t-idle">\u672A\u68C0\u6D4B</span>';
   return '<span class="tag t-idle">\u4ECA\u65E5\u672A\u7B7E</span>';
 }
+function banAgoText(ms){
+  if(!ms) return '';
+  var diff = Date.now() - Number(ms);
+  if(!(diff >= 0)) return '';
+  var mn = Math.floor(diff/60000);
+  if(mn < 1) return '\u521A\u68C0\u6D4B';
+  if(mn < 60) return mn + ' \u5206\u949F\u524D\u68C0\u6D4B';
+  var h = Math.floor(mn/60);
+  if(h < 24) return h + ' \u5C0F\u65F6\u524D\u68C0\u6D4B';
+  return Math.floor(h/24) + ' \u5929\u524D\u68C0\u6D4B';
+}
 function banHintTrae(a){
   if(banRateActive(a)){
     if(!a.banResetAt) return '<div class="washint">\u5DF2\u9650\u6D41\uFF0C\u7B49\u5F85\u89E3\u9664</div>';
@@ -5344,6 +5365,10 @@ function banHintTrae(a){
   if(a.banState==='restricted') return '<div class="washint">\u4E0A\u6E38\u62D2\u7EDD\u8BE5\u8D26\u53F7\u8BF7\u6C42</div>';
   if(a.banState==='token_dead') return '<div class="washint">\u4EE4\u724C\u5931\u6548\uFF0C\u9700\u91CD\u65B0\u626B\u7801</div>';
   if(a.banState==='unknown' && a.banMsg) return '<div class="washint">\u63A2\u6D3B\u672A\u5F97\u51FA\u7ED3\u8BBA\uFF1A' + esc(String(a.banMsg).slice(0,120)) + '</div>';
+  // 状态正常时也要说清「上次什么时候检测的」：否则用户无法区分
+  // 「真的没被限流」和「根本没检测过」，这正是之前漏报被当成正常的土壤。
+  var ago = banAgoText(a.banCheckedAt);
+  if(ago) return '<div class="hint" style="margin:2px 0 0;opacity:.7">' + ago + '</div>';
   return '';
 }
 
@@ -7244,25 +7269,41 @@ var worker_default = {
       return json({ error: e.message || String(e) }, 500);
     }
   },
-  /** Cloudflare Cron Trigger：当天已全部签到则跳过签到，但快照照写；封禁检测每次必跑 */
+  /**
+   * Cloudflare Cron Trigger。
+   *
+   * 两条触发器，靠 event.cron 分流：
+   *   - "10 0 * * *"（每天 08:10 北京）→ 签到 + 快照 + 封禁检测
+   *   - "7 * * * *"（每小时 07 分）   → 只做封禁检测
+   *
+   * 为什么要单独一条每小时触发器：限流是随时发生的，不是每天 08:10 才发生。
+   * 之前封禁检测只挂在 /api/run-all（用户点「一键签到」）上，cron 从不跑它，
+   * 所以「已经被限流」和「页面显示正常」可以并存一整天 —— 这就是用户报的那个 bug。
+   * 每小时探测一次，最坏情况下页面状态滞后不超过一小时。
+   */
   async scheduled(event, env, ctx) {
+    const cronExpr = String((event && event.cron) || "");
+    // 非签到时段的触发器：只探测封禁，不碰签到（签到有幂等键，但没必要每小时内打上游）
+    const banOnly = cronExpr !== "" && cronExpr !== "10 0 * * *";
     ctx.waitUntil(
       (async () => {
         try {
-          // 幂等短路：今天已完成就不再跑签到（避免无谓的上游请求），
-          // 但快照必须照写 —— 否则曲线会断档，历史积累不起来。
-          let alreadyDone = false;
-          if (env.KV) {
-            const done = await env.KV.get("daydone:" + bjDateKey(Date.now())).catch(() => null);
-            alreadyDone = !!done;
+          if (!banOnly) {
+            // 幂等短路：今天已完成就不再跑签到（避免无谓的上游请求），
+            // 但快照必须照写 —— 否则曲线会断档，历史积累不起来。
+            let alreadyDone = false;
+            if (env.KV) {
+              const done = await env.KV.get("daydone:" + bjDateKey(Date.now())).catch(() => null);
+              alreadyDone = !!done;
+            }
+            if (alreadyDone) {
+              console.log("cron: today already done, snapshot only");
+            } else {
+              const cronResult = await runAll(env, "https://cron.internal", false);
+              console.log("cron done:", JSON.stringify({ at: cronResult && cronResult.at, notifyError: cronResult && cronResult.notifyError || null }));
+            }
+            await selfCall(env, "https://cron.internal", "/api/snapshot", {});
           }
-          if (alreadyDone) {
-            console.log("cron: today already done, snapshot only");
-          } else {
-            const cronResult = await runAll(env, "https://cron.internal", false);
-            console.log("cron done:", JSON.stringify({ at: cronResult && cronResult.at, notifyError: cronResult && cronResult.notifyError || null }));
-          }
-          await selfCall(env, "https://cron.internal", "/api/snapshot", {});
           // 封禁检测必须独立于签到：限流是随时发生的，跟今天签没签到毫无关系。
           // 之前只挂在 /api/run-all 上，用户不点「一键签到」就永远不检测 ——
           // 这正是「明明被限流，页面却显示正常」的根因。
