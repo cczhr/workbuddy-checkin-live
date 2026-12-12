@@ -31,6 +31,7 @@ token登录主要是为了方便接码获取到的账号[e接码](ejiema.com) [t
 
 WorkBuddy和trae限流和账号封禁部分代码来自[WorkBuddy接入DSH插件](https://github.com/dingminhua/dsh-connect-workbuddy)[trae接入DSH插件](https://github.com/dingminhua/dsh-connect-trae)
 
+
 > **🔎 在线演示：https://king78big.github.io/workbuddy-checkin-live/**
 > 和部署后的控制台**是同一份界面**（同一套 HTML/CSS/渲染逻辑），只是把后端换成了浏览器里的模拟数据。不用部署、不用登录，随便填个密码就进得去，签到、改名、删号、通知设置都能真的点。数据只存在你自己浏览器里（左下角有「重置」），不发任何网络请求，不含任何真实账号信息。
 
