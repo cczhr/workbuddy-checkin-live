@@ -29,7 +29,9 @@ token登录主要是为了方便接码获取到的账号[e接码](ejiema.com) [t
 [dsh内置clash插件](https://github.com/king78big/dsh-clash-online) （虽然是我自己写的但是用WorkBuddy国际版时不翻墙不能用）
 
 
-WorkBuddy和trae限流和账号封禁部分代码来自[WorkBuddy接入DSH插件](https://github.com/dingminhua/dsh-connect-workbuddy)[trae接入DSH插件](https://github.com/dingminhua/dsh-connect-trae)
+WorkBuddy和trae限流和账号封禁部分代码来自
+[WorkBuddy接入DSH插件](https://github.com/dingminhua/dsh-connect-workbuddy)
+[trae接入DSH插件](https://github.com/dingminhua/dsh-connect-trae)
 
 
 > **🔎 在线演示：https://king78big.github.io/workbuddy-checkin-live/**
