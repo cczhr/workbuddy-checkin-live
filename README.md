@@ -7,7 +7,7 @@
 **与原版的区别**
 **+**增加了更详细的积分显示
 **+**增加原版没有的WorkBuddy国际版签到
-**+**增加了账号token登录
+**+**增加了账号access_token登录
 **+**WorkBuddy账号封禁和限流显示（trae很快上线）
 **+**增加了积分曲线更直观的展示了积分用量
 **-**删除了Qoder相关代码和显示因为Qoder已停止免费送积分
@@ -17,11 +17,11 @@ token登录主要是为了方便接码获取到的账号[e接码]（ejiema.com�
 
 **我正在使用的好用插件**
 
-[WorkBuddy接入DSH插件]（https://github.com/dingminhua/dsh-connect-workbuddy）
+[WorkBuddy接入DSH插件](https://github.com/dingminhua/dsh-connect-workbuddy)
 
-[trae接入DSH插件]（https://github.com/dingminhua/dsh-connect-trae）
+[trae接入DSH插件](https://github.com/dingminhua/dsh-connect-trae)
 
-[dsh内置clash插件]（https://github.com/king78big/dsh-clash-online）  （虽然是我自己写的但是用WorkBuddy国际版时不翻墙不能用）
+[dsh内置clash插件](https://github.com/king78big/dsh-clash-online) （虽然是我自己写的但是用WorkBuddy国际版时不翻墙不能用）
 
 
 > **🔎 在线演示：https://king78big.github.io/workbuddy-checkin-live/**
