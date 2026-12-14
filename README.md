@@ -39,7 +39,17 @@ WorkBuddy和trae限流和账号封禁部分代码来自
 
 > **一键部署（推荐）：**
 
+**固定版本（推荐，本次发布 = v3.0.9）：**
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/king78big/workbuddy-checkin-live/tree/release-v3.0.9)
+
+上面这个按钮拉的是 `release-v3.0.9` 分支，内容锁死在本版本，上游后续改动不会影响你部署出来的东西。
+
+想始终跟最新代码（含之后的修复）就用这个：
+
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/king78big/workbuddy-checkin-live)
+
+> 两个按钮现在部署出来的东西完全一样（`release-v3.0.9` 与 `main` 指向同一个提交），区别只在于固定版本按钮把代码钉住，不会随仓库后续变化。
 
 点上面的按钮 → 登录 Cloudflare → 填 `ADMIN_TOKEN`（页面登录密码）、`MASTER_KEY`（加密密钥，下方有生成方法）和 `GH_PAT`（双通道，可选）→ 部署完成。KV 命名空间会**自动创建并绑定**，不用手动建。
 
@@ -57,7 +67,7 @@ WorkBuddy和trae限流和账号封禁部分代码来自
 | ------ | ------------- | ------------- |
 | 加账号   | 抖音扫码          | 微信扫码 / 令牌登录   |
 | 签到内容  | 每日积分领取        | 每日签到          |
-| 列表显示  | 剩余积分、最早到期     | 剩余积分、最早到期     |
+| 列表显示  | 剩余积分、真实到期时间    | 剩余积分、真实到期时间    |
 
 两个平台共用一套部署、一套 `KV`，数据按 `trae:` / `wb:` 前缀隔离。
 
@@ -378,6 +388,13 @@ Cloudflare Cron **只认 UTC**，换算为 **北京时间 = UTC + 8**。`wrangle
 
 ## 变更日志
 
+### v3.0.9
+
+- **修复：剩余积分时间不再是「最早一批到期」而是真实可用时间。** 积分是分批到期的（例如某账号共 1159.9 分，其中只有 9.88 分在 18 天后到期，剩下 1150 分要 30 天后才到期）。以前主行直接写最早那批的倒计时，看上去像「18 天后积分全没了」。现在主行给的是**全部积分彻底归零的时间**，展开区同时列出「最早 2027-01-01 19:24 · 最晚 2027-01-14 08:10」，两个时刻都摆出来，谁也不骗。
+- **修复：剩余时间区间挤成一行溢出、撑出横向滚动条。** 区间文案改为紧凑格式（`18 天→30 天`，不足一天的那一头才带小时），时间列宽改成可收缩（`minmax()`），移动端断点同步收窄，长文案走省略号，`title` 里仍是完整信息。
+- **修复：即将到期提示条同样改用天数表述**，和主列表口径一致，不再一处「18 天 7 小时」一处「18 天」。
+- 版本号 / `BUILD` 常量均为 `3.0.9`。
+
 ### v3.0.1
 
 - **新增：WorkBuddy 令牌登录。** WorkBuddy 面板右侧新增「令牌登录 · WorkBuddy」卡片，粘贴 `access_token` / `refresh_token` 的 JSON 即可导入账号，支持单对象、对象数组、Chrome 扩展导出的整段 `auth_raw`，一次可导入多个账号；自动按 uid 查重，重复的只更新不新增。新接口 `POST /wb/api/login/token`。
@@ -393,5 +410,6 @@ Cloudflare Cron **只认 UTC**，换算为 **北京时间 = UTC + 8**。`wrangle
 
 - GitHub 仓库：https://github.com/king78big/workbuddy-checkin-live
 - **在线演示（GitHub Pages，纯前端模拟）：https://king78big.github.io/workbuddy-checkin-live/**
-- 当前版本：v3.0.1（`package.json` 的 `version` 与页面 `BUILD` 常量）
+- 当前版本：v3.0.9（`package.json` 的 `version` 与页面 `BUILD` 常量）
+- 本版发布：https://github.com/king78big/workbuddy-checkin-live/releases/tag/v3.0.9
 - 历史版本：v2.0.0（https://github.com/king78big/workbuddy-checkin-live/releases/tag/v2.0.0）
