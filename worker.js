@@ -40,11 +40,29 @@ var Trae = (() => {
   // 探活模型必须是 roster 里真实存在、且该账号套餐能用的：实测 glm-5.2 在
   // solo_work_lite / solo_work_remote 两个 function 上都能出字（2026-12-13 复测）。
   const PROBE_MODEL = "glm-5.2";
-  // 探活 function 的第一顺位。solo_work_lite 在实测里对 glm 系列可用，但它对
-  // deepseek 系列回 4001（该 function 的 roster 里没有），所以探活失败时必须
-  // 换到 solo_work_remote 再试一次 —— 否则一个「模型不在该 function 名单里」
-  // 会被误读成「账号不可用」，进而退回签到状态判定，把限流彻底漏掉。
-  const PROBE_FUNCTIONS = ["solo_work_lite", "solo_work_remote"];
+  // 探活 function 列表 = 用户实际会用到的通道，按优先级排。
+  //
+  // 2026-12-13 复盘的根因：旧代码把前两个 function 试通就 return，只要
+  // solo_work_lite 上 glm-5.2 能出字就判 ok，而用户真正在用的是
+  // solo_work_remote 上的 deepseek-v4.1-flash —— 于是「已经被 4011 限流」的
+  // 账号在页面上显示为正常。实测证据：同一个账号（贝利亚）在
+  // solo_work_lite/glm-5.2、solo_work_remote/deepseek-v4.1-flash、solo_agent、
+  // chat_v3 上全部回 4011，但旧探针因为先命中 lite/glm-5.2 就停了。
+  //
+  // 所以探针必须覆盖「每个真实通道至少打一发」，且任一通道被限流就定案为
+  // rate —— 限流是账号级事实，一条通道被拒就足以说明这个账号现在发不出请求。
+  // 代价是每次 bancheck 最多 4 个最小请求；只在手动/定时 bancheck 时跑，可接受。
+  const PROBE_FUNCTIONS = ["solo_work_remote", "solo_work_lite", "solo_agent", "chat_v3"];
+  // 每个 function 用哪个模型探：必须是该 function roster 里真实存在的，
+  // 否则会拿到 4001「param is invalid」，把探测变成噪音。
+  // 取自 2026-12-13 的 batch_get_detail_param 实测名单。
+  const PROBE_TARGETS = [
+    { fn: "solo_work_remote", model: "deepseek-v4.1-flash" },
+    { fn: "solo_work_remote", model: "glm-5.3" },
+    { fn: "solo_work_lite", model: "glm-5.2" },
+    { fn: "solo_agent", model: "glm-5.2" },
+    { fn: "chat_v3", model: "glm-5.2" }
+  ];
   // SSE 帧 code 语义（对齐 dsh-connect-trae 的 CODE_VERDICTS / TRAE_ERROR_HINTS）：
   //   1005 → 套餐不覆盖该模型（gated，与账号状态无关）
   //   2001 → 上游 function 配置缺失（瞬时，等它自己恢复；不是账号问题）
@@ -428,22 +446,36 @@ var Trae = (() => {
     if (!rt) throw new Error("\u8D26\u53F7\u6CA1\u6709 refreshToken");
     const hasKeys = !!(acct.privateKeyPem && acct.publicKeyPem);
     if (!hasKeys) {
-      const body = JSON.stringify({
-        ClientID: CLIENT_ID_OLD,
-        RefreshToken: rt,
-        ClientSecret: "-",
-        UserID: ""
-      });
-      const r = await traeFetch(EP.exchangeLegacy, {
-        headers: { Accept: "application/json", "User-Agent": UA },
-        body
-      });
-      const token = r.json?.Result?.Token;
-      if (r.status >= 400 || !token) throw new Error("\u5237\u65B0\u4EE4\u724C\u5931\u8D25: " + explainRefreshErr(r.json, r.text));
-      return {
-        accessToken: token,
-        refreshToken: r.json.Result.RefreshToken || rt
-      };
+      // 无设备私钥（例如从 DSH 的 .trae-auth.cn.json 直接导入的 token）只能走 legacy
+      // ExchangeToken。实测（2026-12-13）：
+      //   ClientID=en1oxy7wnw8j9n → 400 / 10101 "refresh token is not matched to the client"
+      //   ClientID=ono9krqynydwx5 → 200，正常返回 Token
+      // 也就是说这条 RT 是发给 IDE_PC(ono9krqynydwx5) 的，写死老 clientId 会 100% 失败。
+      // 改成按顺序试，谁先成功用谁；同时把轮换后的新 RT 带回去，否则下次刷新就作废。
+      const legacyClients = [acct.clientId || CLIENT_ID_IDE, CLIENT_ID_OLD]
+        .filter((v, i, arr) => v && arr.indexOf(v) === i);
+      let legacyErr = null;
+      for (const cid of legacyClients) {
+        const body = JSON.stringify({
+          ClientID: cid,
+          RefreshToken: rt,
+          ClientSecret: "-",
+          UserID: ""
+        });
+        const r = await traeFetch(EP.exchangeLegacy, {
+          headers: { Accept: "application/json", "User-Agent": UA },
+          body
+        });
+        const token = r.json?.Result?.Token;
+        if (r.status < 400 && token) {
+          return {
+            accessToken: token,
+            refreshToken: r.json.Result.RefreshToken || rt
+          };
+        }
+        legacyErr = r;
+      }
+      throw new Error("\u5237\u65B0\u4EE4\u724C\u5931\u8D25: " + explainRefreshErr(legacyErr?.json, legacyErr?.text));
     }
     const combos = [
       [acct.clientId || CLIENT_ID_IDE, acct.platformCode || "IDE_PC"],
@@ -605,11 +637,12 @@ var Trae = (() => {
   // 真实的 chat 探活：返回 { kind, code, message, bytes }，kind 取值见下方分支。
   // 一次只花 1 个最小请求；不做多模型轮询，避免把探活变成额外配额消耗。
   // 单个 function 打一发探活，返回这一发的判定 + 全部 code（诊断用）。
-  async function chatProbeOnce(token, acct, fnName) {
+  async function chatProbeOnce(token, acct, fnName, modelName) {
+    const useModel = modelName || PROBE_MODEL;
     const body = JSON.stringify({
       messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-      model: PROBE_MODEL,
-      config_name: PROBE_MODEL,
+      model: useModel,
+      config_name: useModel,
       function: fnName,
       stream: true,
       session_id: crypto.randomUUID()
@@ -669,24 +702,58 @@ var Trae = (() => {
   }
   __name(chatProbeOnce, "chatProbeOnce");
   __name2(chatProbeOnce, "chatProbeOnce");
-  // 探活：逐个 function 试，谁先给出「确定结论」就用谁。
-  // 名单类结果（gated/unsupported/transient）说的是「这个 function × 这个模型」而不是账号，
-  // 所以换下一个 function 重试；rate/exhausted/restricted/token_dead/ok 是账号级事实，立即定案。
+  // 探活：把「用户真实会用到的每条通道」都打一发，再综合定案。
+  //
+  // 2026-12-13 修复：旧实现「第一个返回账号级结论的就 return」，只要
+  // solo_work_lite/glm-5.2 出字就判 ok —— 而用户实际跑的是
+  // solo_work_remote/deepseek-v4.1-flash。实测同一个账号（贝利亚）在
+  // lite/glm-5.2 上也回 4011，所以旧代码并非「探不到」，而是**先命中了
+  // 别的 function 就停了**，从未真正探到那条会 4011 的通道。
+  //
+  // 新规则：
+  //   · rate / exhausted / restricted / token_dead 是账号级且是坏消息 →
+  //     命中即刻定案（省请求，且坏消息优先，不会被后面的 ok 洗白）。
+  //   · ok 不再提前返回：ok 只证明「这条通道能出字」，不能证明「账号没被限流」。
+  //     继续把剩下的通道打完，最后才综合。
+  //   · 全部通道都 ok → ok；有坏消息 → 用最严重的那条；全是名单类
+  //     （gated/unsupported/transient）→ 按原优先级给结论。
+  const CHAT_BAD_RANK = { rate: 5, exhausted: 4, restricted: 3, token_dead: 2 };
+  // 限流状态下多久重探一次。它只决定「什么时候值得再打一发探针」，
+  // 不决定「限流什么时候解除」——后者只能由上游的回答决定。
+  const BAN_RECHECK_MS = 15 * 6e4;
   async function chatProbe(token, acct) {
     const tries = [];
+    const seen = new Set();
+    const targets = PROBE_TARGETS && PROBE_TARGETS.length
+      ? PROBE_TARGETS
+      : PROBE_FUNCTIONS.map(function (f) { return { fn: f, model: PROBE_MODEL }; });
+    let worst = null;
+    let worstRank = -1;
+    let okHit = null;
     let last = null;
-    for (const fnName of PROBE_FUNCTIONS) {
+    for (const t of targets) {
+      const key = t.fn + "|" + t.model;
+      if (seen.has(key)) continue;
+      seen.add(key);
       let r;
       try {
-        r = await chatProbeOnce(token, acct, fnName);
+        r = await chatProbeOnce(token, acct, t.fn, t.model);
       } catch (e) {
-        r = { fn: fnName, kind: "unknown", code: 0, message: String((e && e.message) || e).slice(0, 160), codes: [], bytes: 0, status: 0 };
+        r = { fn: t.fn, kind: "unknown", code: 0, message: String((e && e.message) || e).slice(0, 160), codes: [], bytes: 0, status: 0 };
       }
-      tries.push({ fn: r.fn, kind: r.kind, code: r.code, codes: r.codes, status: r.status, bytes: r.bytes });
+      tries.push({ fn: r.fn, model: t.model, kind: r.kind, code: r.code, codes: r.codes, status: r.status, bytes: r.bytes });
       last = r;
-      const accountLevel = r.kind === "rate" || r.kind === "exhausted" || r.kind === "restricted" || r.kind === "token_dead" || r.kind === "ok";
-      if (accountLevel) return Object.assign({}, r, { tries });
+      const rank = CHAT_BAD_RANK[r.kind];
+      if (rank) {
+        if (rank > worstRank) { worstRank = rank; worst = r; }
+        // 限流是最严重且最常见的坏消息，命中即停，不必再打后面的通道
+        if (r.kind === "rate") break;
+        continue;
+      }
+      if (r.kind === "ok" && !okHit) okHit = r;
     }
+    if (worst) return Object.assign({}, worst, { tries });
+    if (okHit) return Object.assign({}, okHit, { tries });
     return Object.assign({}, last || { kind: "unknown", code: 0, message: "", codes: [], bytes: 0 }, { tries });
   }
   __name(chatProbe, "chatProbe");
@@ -695,20 +762,33 @@ var Trae = (() => {
   function banExpireAt(a) {
     if (!a || a.banState !== "rate") return 0;
     const t = Number(a.banResetAt || 0);
-    return t > 0 ? t : Number(a.banCheckedAt || 0) + 6 * 36e5;
+    if (t > 0) return t;
+    // 上游没给时间时的兜底：只表示「多久之后该重探一次」，不再表示「限流已解除」。
+    //
+    // 旧实现返回「探测时间 + 6 小时」，而 banEffState() 一到点就把 rate 当成不存在。
+    // 这是「被限流了但页面不显示」的真实成因（2026-12-13 用户报）：Trae 的 4011
+    // 正文不带任何时间，banResetAt 永远是 null，于是每 6 小时红章自己消失一次，
+    // 用户下次打开看到一片正常，实际请求照样 4011。而且这个「到期」是本地编的，
+    // 上游从没说过 6 小时。
+    return Number(a.banCheckedAt || 0) + BAN_RECHECK_MS;
   }
   __name(banExpireAt, "banExpireAt");
   function banEffState(a) {
     if (!a || !a.banState) return "";
     if (a.banState === "rate") {
-      const t = banExpireAt(a);
-      return t > 0 && t <= Date.now() ? "" : "rate";
+      // 只有上游明确给出的 banResetAt 到点，才算「限流确实解除了」。
+      // 上游没给时间（Trae 4011 的常态）时，state 一直是 rate，直到下一次
+      // bancheck 真的探通了才清掉 —— 绝不靠本地计时器把它抹掉。
+      const t = Number(a.banResetAt || 0);
+      if (t > 0 && t <= Date.now()) return "";
+      return "rate";
     }
     return a.banState;
   }
   __name(banEffState, "banEffState");
   // 限流/配额的到期时间：上游中文网关若在正文里写了「将在 YYYY-MM-DD HH:MM:SS UTC+8 重置」
-  // 就照抄；没写就返回 0，交给 banExpireAt 用「探测时间 + 6 小时」兜底，绝不自己编时间。
+  // 就照抄；没写就返回 0。返回 0 意味着「上游没说何时恢复」，调用方必须如实说不知道，
+  // 不能自己编一个倒计时——Trae 的 4011 正文本身就不带任何时间。
   function parseResetAt(msg) {
     const s = String(msg || "");
     const re = /(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\s*UTC\s*([+-])(\d{1,2})(?::?(\d{2}))?/i;
@@ -800,7 +880,7 @@ var Trae = (() => {
     }
     // chat 探活能出字 = 真的可用；此时若被 gated/unsupported 挡住只是探活模型的问题，
     // 在 msg 里说清楚，state 仍然是 ok。
-    const note = probe.kind === "ok" ? "" : "\u63A2\u6D3B\u6A21\u578B " + PROBE_MODEL + " \u5728 " + PROBE_FUNCTIONS.join("/") + " \u4E0A\u90FD\u4E0D\u53EF\u7528\uFF08" + probe.kind + " " + (probe.code || "") + "\uFF09\uFF0C\u5DF2\u6539\u7528\u7B7E\u5230\u72B6\u6001\u5224\u5B9A";
+    const note = probe.kind === "ok" ? "" : "\u63A2\u6D3B\u901A\u9053 " + (probe.tries || []).map(function (t) { return t.fn + "/" + (t.model || PROBE_MODEL); }).join("\u3001") + " \u90FD\u4E0D\u53EF\u7528\uFF08" + probe.kind + " " + (probe.code || "") + "\uFF09\uFF0C\u5DF2\u6539\u7528\u7B7E\u5230\u72B6\u6001\u5224\u5B9A";
     return { state: "ok", code: 0, msg: note, resetAt: 0, credits: left, probe: probe.tries || [] };
   }
   __name(detectBan, "detectBan");
@@ -825,6 +905,12 @@ var Trae = (() => {
           await putAccount(env, a);
         }
         const v = await detectBan(token, a);
+        // KV 每日写入有硬上限（免费 1000 次），每小时无条件回写会把额度烧完，
+        // 然后签到结果写不进去、索引也无法自愈。只有状态真变了才落库。
+        const changed = a.banState !== v.state
+          || (a.banMsg || "") !== (v.msg || "")
+          || (a.banCode || null) !== (v.code || null)
+          || (a.banResetAt || null) !== (v.resetAt || null);
         a.banState = v.state;
         a.banMsg = v.msg || "";
         a.banCode = v.code || null;
@@ -834,7 +920,7 @@ var Trae = (() => {
         // 不用再让用户复现一次。
         if (Array.isArray(v.probe)) a.banProbe = v.probe.slice(0, 4);
         if (typeof v.credits === "number") a.credits = Math.round(v.credits * 100) / 100;
-        await putAccount(env, a);
+        if (changed) await putAccount(env, a).catch(() => null);
         row.banState = v.state;
         row.banMsg = a.banMsg;
         row.banCode = a.banCode;
@@ -891,7 +977,13 @@ var Trae = (() => {
       list.push(x);
     }
     const have = seen;
-    const scan = await env.TRAE_KV.list({ prefix: "acct:" }).catch(() => null);
+    // KV.list 是独立计费的「list 操作」（1000 次/天），而 listAccounts 在一次
+    // /api/balance 里会被平台×账号反复调用。索引里已经存了完整列表，
+    // 平时靠 get 读索引就够；只有索引缺失或明显不一致时才做一次 scan 自愈。
+    const needScan = !raw || !list.length;
+    const scan = needScan
+      ? await env.TRAE_KV.list({ prefix: "acct:" }).catch(() => null)
+      : null;
     const keys = scan && scan.keys ? scan.keys : [];
     let changed = dirty;
     // 索引里指向已经不存在的 acct: 键时，说明这个账号早被删掉或键丢了，
@@ -946,6 +1038,19 @@ var Trae = (() => {
   async function putAccount(env, acct) {
     await env.TRAE_KV.put(acctKey(acct.id), await sealRecord(env, acct));
   }
+  // 落库失败（KV 写入额度耗尽、临时故障）不能把上游已经签到的结果改判成失败。
+  // 这里把异常吞掉并返回 false，调用方用 saved 字段告知前端。
+  async function safePutAccount(env, acct) {
+    try {
+      await putAccount(env, acct);
+      return true;
+    } catch (e) {
+      console.log("putAccount failed:", String((e && e.message) || e));
+      return false;
+    }
+  }
+  __name(safePutAccount, "safePutAccount");
+  __name2(safePutAccount, "safePutAccount");
   __name(putAccount, "putAccount");
   __name2(putAccount, "putAccount");
   const bjDay = /* @__PURE__ */ __name2((ms = Date.now()) => new Date(ms + 8 * 36e5).toISOString().slice(0, 10), "bjDay");
@@ -977,12 +1082,12 @@ var Trae = (() => {
         acct.accessToken = token;
         acct.accessExp = jwtExp(token);
         acct.tokenRefreshedAt = now;
-        await putAccount(env, acct);
+          await safePutAccount(env, acct);
       } catch (e) {
         acct.lastState = "token_dead";
         acct.lastMsg = e.message;
         acct.lastRun = now;
-        await putAccount(env, acct);
+        await safePutAccount(env, acct);
         return { ...base, state: "token_dead", msg: e.message };
       }
     }
@@ -994,13 +1099,13 @@ var Trae = (() => {
         acct.refreshToken = t.refreshToken;
         acct.accessToken = token;
         acct.accessExp = jwtExp(token);
-        await putAccount(env, acct);
+        await safePutAccount(env, acct);
         res = await claim(token, acct);
       } catch (e) {
         acct.lastState = "token_dead";
         acct.lastMsg = e.message;
         acct.lastRun = now;
-        await putAccount(env, acct);
+        await safePutAccount(env, acct);
         return { ...base, state: "token_dead", msg: e.message };
       }
     }
@@ -1010,7 +1115,7 @@ var Trae = (() => {
       acct.cooldownUntil = now + mins * 6e4;
       acct.lastState = "rate";
       acct.lastMsg = `\u9650\u6D41 9074\uFF0C\u51B7\u5374 ${mins} \u5206\u949F`;
-      await putAccount(env, acct);
+      await safePutAccount(env, acct);
       return { ...base, state: "rate", msg: acct.lastMsg };
     }
     if (res.code === CODE_ALREADY) {
@@ -1023,13 +1128,13 @@ var Trae = (() => {
         acct.credits = st.credits ?? acct.credits ?? null;
         acct.checkedIn = true;
       }
-      await putAccount(env, acct);
-      return { ...base, state: "already", msg: "\u4ECA\u65E5\u5DF2\u7B7E", credits: acct.credits ?? null };
+      const okA = await safePutAccount(env, acct);
+      return { ...base, state: "already", msg: "\u4ECA\u65E5\u5DF2\u7B7E", credits: acct.credits ?? null, saved: okA };
     }
     if (res.code !== CODE_OK) {
       acct.lastState = "error";
       acct.lastMsg = `\u7B7E\u5230\u5931\u8D25 code=${res.code} ${res.msg ?? ""}`.trim();
-      await putAccount(env, acct);
+      await safePutAccount(env, acct);
       return { ...base, state: "error", msg: acct.lastMsg };
     }
     let confirmed = false;
@@ -1048,8 +1153,8 @@ var Trae = (() => {
       acct.lastMsg = "\u5DF2\u63D0\u4EA4\uFF0C\u4F46\u56DE\u67E5\u672A\u786E\u8BA4\uFF0C\u7B49\u4E0B\u8F6E\u518D\u8BD5";
       acct.credits = bal2 ?? credits ?? acct.credits ?? null;
       acct.cooldownUntil = now + 12 * 6e4;
-      await putAccount(env, acct);
-      return { ...base, state: "pending", msg: acct.lastMsg, credits: acct.credits ?? null };
+      const okP = await safePutAccount(env, acct);
+      return { ...base, state: "pending", msg: acct.lastMsg, credits: acct.credits ?? null, saved: okP };
     }
     const bal = await creditsOf(token, acct).catch(() => null);
     acct.lastState = "checked";
@@ -1061,13 +1166,14 @@ var Trae = (() => {
     acct.credits = bal ?? credits ?? acct.credits ?? null;
     acct.checkedIn = true;
     acct.cooldownUntil = 0;
-    await putAccount(env, acct);
+    const okS = await safePutAccount(env, acct);
     return {
       ...base,
       state: "checked",
       msg: acct.lastMsg,
       credits: acct.credits ?? null,
-      points: res.points ?? null
+      points: res.points ?? null,
+      saved: okS
     };
   }
   __name(signinOne, "signinOne");
@@ -1131,13 +1237,100 @@ var Trae = (() => {
     const acct = await getAccount(env, id);
     if (!acct) return json2({ error: "\u8D26\u53F7\u4E0D\u5B58\u5728" }, 404);
     acct.label = label;
-    await putAccount(env, acct);
+    await safePutAccount(env, acct);
     const list = await listAccounts(env);
     await saveIndex(env, list.map((x) => x.id === id ? { ...x, label } : x));
     return json2({ ok: true, id, label });
   }
   __name(handleRename, "handleRename");
   __name2(handleRename, "handleRename");
+  /**
+   * 导入「只有 refreshToken、没有设备私钥」的账号。
+   *
+   * 为什么需要它：扫码登录会在本服务里现生成设备密钥，账号带 privateKeyPem，刷新走
+   * 带签名的 ExchangeToken；而 DSH 插件（dsh-connect-trae）落盘的是
+   * `~/.dsh/.trae-auth.cn.json` —— 只有 accessToken/refreshToken，没有设备密钥。
+   * 这类账号以前根本进不了签到池，于是「DSH 里明明被 4011 限流、签到页却看不到」
+   * （2026-12-13 用户报的正是这个：被限流的账号叫「贝利亚」，压根不在池子里）。
+   *
+   * 刷新路径：refreshTokens() 里 hasKeys=false 的分支走 legacy ExchangeToken，
+   * 按 clientId 逐个试（实测必须用 ono9krqynydwx5，en1oxy7wnw8j9n 会回 10101
+   * "refresh token is not matched to the client"）。
+   */
+  async function handleImportToken(request, env) {
+    const body = await readBody(request);
+    const raw = body && (body.json !== void 0 ? body.json : body.text !== void 0 ? body.text : body);
+    let items = [];
+    if (typeof raw === "string") {
+      const s = raw.trim();
+      if (!s) return json2({ error: "\u8BF7\u7C98\u5165 refreshToken \u6216 .trae-auth.cn.json \u5185\u5BB9" }, 400);
+      try {
+        const j = JSON.parse(s);
+        items = Array.isArray(j) ? j : (j.credentials || [j]);
+      } catch {
+        // 裸 token 字符串：一段 refreshToken 直接当一条记录
+        items = [{ refreshToken: s }];
+      }
+    } else if (Array.isArray(raw)) {
+      items = raw;
+    } else if (raw && typeof raw === "object") {
+      items = raw.credentials || [raw];
+    }
+    if (!items.length) return json2({ error: "\u6CA1\u89E3\u6790\u51FA\u4EFB\u4F55\u8D26\u53F7" }, 400);
+
+    const out = [];
+    for (const it of items) {
+      if (!it || typeof it !== "object") continue;
+      const rt = String(it.refreshToken || it.refresh_token || it.RefreshToken || "").trim();
+      if (!rt) { out.push({ ok: false, error: "missing refreshToken" }); continue; }
+      const at = String(it.accessToken || it.access_token || "").trim();
+      const label = String(it.accountName || it.label || it.nickname || "").trim()
+        || nicknameFromJwt(at) || nicknameFromJwt(rt) || ("Trae-" + rt.slice(-4));
+      const acct = {
+        id: randomId(9),
+        label: label.slice(0, 40),
+        refreshToken: rt,
+        accessToken: at,
+        // 没有设备私钥：refreshTokens() 会自动走 legacy 分支
+        deviceId: String(it.deviceId || it.device_id || ""),
+        machineId: String(it.machineId || it.machine_id || ""),
+        privateKeyPem: "",
+        publicKeyPem: "",
+        deviceName: "PC",
+        deviceModel: "",
+        deviceBrand: "",
+        deviceType: "Windows",
+        osInfo: "Windows",
+        osVersion: "10.0.19045",
+        // 实测这类 RT 属于 IDE_PC(ono9krqynydwx5)，写进账号里让刷新优先用它
+        clientId: String(it.clientId || CLIENT_ID_IDE),
+        platformCode: String(it.platformCode || "IDE_PC"),
+        source: "token",
+        createdAt: Date.now(),
+        lastState: "new",
+        lastMsg: "\u5BFC\u5165\u4EE4\u724C\uFF0C\u5C1A\u672A\u8FD0\u884C",
+        cooldownUntil: 0
+      };
+      const list = await listAccounts(env);
+      // 同一条 RT 重复导入时直接复用，避免界面上出现两个同源账号
+      let dup = null;
+      for (const m of list) {
+        const old = await getAccount(env, m.id).catch(() => null);
+        if (old && String(old.refreshToken || "") === rt) { dup = old; break; }
+      }
+      if (dup) {
+        out.push({ ok: true, id: dup.id, label: dup.label, dedup: true });
+        continue;
+      }
+      await safePutAccount(env, acct);
+      list.push({ id: acct.id, label: acct.label, createdAt: acct.createdAt });
+      await saveIndex(env, list);
+      out.push({ ok: true, id: acct.id, label: acct.label, dedup: false });
+    }
+    return json2({ ok: true, count: out.filter((x) => x.ok).length, results: out });
+  }
+  __name(handleImportToken, "handleImportToken");
+  __name2(handleImportToken, "handleImportToken");
   async function handleExportAccounts(request, env, onlyId) {
     const list = await listAccounts(env);
     const out = [];
@@ -1228,7 +1421,7 @@ var Trae = (() => {
           acct.refreshToken = t.refreshToken;
           acct.accessToken = token;
           acct.accessExp = jwtExp(token);
-          await putAccount(env, acct);
+          await safePutAccount(env, acct);
         }
         const st = await traeFetch(EP.status, { headers: ugHeaders(token, acct), body: REQ_BODY });
         const en = await traeFetch(EP.entitle, { headers: ugHeaders(token, acct), body: '{"require_usage": true}' });
@@ -1547,7 +1740,7 @@ ${lines.join("\n")}
       cooldownUntil: 0
     };
     const list = await listAccounts(env);
-    await putAccount(env, acct);
+    await safePutAccount(env, acct);
     const meta = { id, label: acct.label, createdAt: acct.createdAt };
     const at = list.findIndex((x) => x && x.id === id);
     if (at >= 0) list[at] = { ...list[at], ...meta };
@@ -1794,6 +1987,7 @@ ${lines.join("\n")}
         if (path === "/api/accounts/remove" && method === "POST") return handleRemove(request, env);
         if (path === "/api/export" && method === "POST") return handleExportAccounts(request, env, url.searchParams.get("id") || "");
         if (path === "/api/rename" && method === "POST") return handleRename(request, env);
+        if (path === "/api/import-token" && method === "POST") return handleImportToken(request, env);
         if (path === "/api/run" && method === "POST") {
           const force = url.searchParams.get("force") === "1";
           return handleRun(request, env, force, url.searchParams.get("id") || "");
@@ -1963,7 +2157,11 @@ var WorkBuddy = (() => {
       list.push(x);
     }
     const have = seen;
-    const scan = await env.WB_KV.list({ prefix: "acct:" }).catch(() => null);
+    // 同 Trae 侧：KV.list 单独计额度，索引存在时不再扫全表。
+    const needScan = !raw || !list.length;
+    const scan = needScan
+      ? await env.WB_KV.list({ prefix: "acct:" }).catch(() => null)
+      : null;
     const keys = scan && scan.keys ? scan.keys : [];
     let changed = dirty;
     // 索引里指向已经不存在的 acct: 键时，说明这个账号早被删掉或键丢了，
@@ -2017,6 +2215,18 @@ var WorkBuddy = (() => {
   async function putAccount(env, acct) {
     await env.WB_KV.put(acctKey(acct.id), await sealRecord(env, acct));
   }
+  // 落库失败（KV 写入额度耗尽、临时故障）不能把上游已经签到的结果改判成失败。
+  async function safePutAccount(env, acct) {
+    try {
+      await putAccount(env, acct);
+      return true;
+    } catch (e) {
+      console.log("wb putAccount failed:", String((e && e.message) || e));
+      return false;
+    }
+  }
+  __name(safePutAccount, "safePutAccount");
+  __name2(safePutAccount, "safePutAccount");
   __name(putAccount, "putAccount");
   __name2(putAccount, "putAccount");
   async function wbFetch(path, { method = "POST", headers = {}, body = "{}", timeout = 2e4, region = "cn" } = {}) {
@@ -2218,7 +2428,7 @@ var WorkBuddy = (() => {
     // 反过来的话 listAccounts 会扫描到刚写进去的 acct: 键并自动把它补进索引，
     // 随后这里又 push 一次，同一个账号就在列表里出现两行。
     const list = await listAccounts(env);
-    await putAccount(env, acct);
+    await safePutAccount(env, acct);
     const at = list.findIndex((x) => x && x.id === id);
     const meta = { id, label: acct.label, region: rg.key, createdAt: acct.createdAt };
     if (at >= 0) list[at] = { ...list[at], ...meta };
@@ -2869,12 +3079,17 @@ var WorkBuddy = (() => {
           await putAccount(env, a);
         }
         const v = await detectBan(t.accessToken, a.uid || uidFromToken(t.accessToken), region);
+        // 同 Trae 侧：状态没变就不写，否则每小时一轮把 KV 写入额度烧光。
+        const changed = a.banState !== v.state
+          || (a.banMsg || "") !== (v.msg || "")
+          || (a.banCode || null) !== (v.code || null)
+          || (a.banResetAt || null) !== (v.resetAt || null);
         a.banState = v.state;
         a.banMsg = v.msg;
         a.banCode = v.code || null;
         a.banCheckedAt = Date.now();
         a.banResetAt = v.resetAt || null;
-        await putAccount(env, a);
+        if (changed) await putAccount(env, a).catch(() => null);
         row.banState = v.state;
         row.banMsg = v.msg;
         row.banCode = v.code || null;
@@ -2913,7 +3128,7 @@ var WorkBuddy = (() => {
       acct.lastState = e.fatal ? "token_dead" : "error";
       acct.lastMsg = e.message;
       acct.lastRun = now;
-      await putAccount(env, acct);
+      await safePutAccount(env, acct);
       return { id: acct.id, label: acct.label, region, state: acct.lastState, msg: e.message };
     }
     const prevRt = String(acct.refreshToken || "");
@@ -2937,7 +3152,7 @@ var WorkBuddy = (() => {
       acct.lastState = "error";
       acct.lastMsg = `${isIntl ? "\u4FDD\u53F7" : "\u7B7E\u5230"}\u8BF7\u6C42\u5F02\u5E38: ${e.message}`;
       acct.lastRun = now;
-      await putAccount(env, acct);
+      await safePutAccount(env, acct);
       return { id: acct.id, label: acct.label, region, state: "error", msg: acct.lastMsg };
     }
     let streak = null;
@@ -3021,12 +3236,13 @@ var WorkBuddy = (() => {
       }
       if (isIntl && result.state === "checked") acct.totalSigned = (acct.totalSigned ?? 0) + 1;
     }
-    await putAccount(env, acct);
+    const wbSaved = await safePutAccount(env, acct);
     return {
       id: acct.id,
       label: acct.label,
       region,
       state: acct.lastState,
+      saved: wbSaved,
       msg: acct.lastMsg,
       streak,
       total,
@@ -3334,7 +3550,7 @@ var WorkBuddy = (() => {
       if (!a) continue;
       // \u9650\u6D41\u662F\u5E26\u5230\u671F\u65F6\u95F4\u7684\u4E34\u65F6\u72B6\u6001\uFF1A\u4E0A\u6E38\u89E3\u9650\u540E\u9875\u9762\u4E0D\u8BE5\u7EE7\u7EED\u6302\u7EA2\u7AE0\u3002
       // \u5230\u70B9\u5C31\u5728\u8FD9\u91CC\u5F53\u4F5C\u6CA1\u6709\u8FD9\u4E2A\u72B6\u6001\uFF0C\u4E0D\u56DE\u5199 KV\uFF08\u907F\u514D\u6BCF\u6B21\u5217\u8868\u90FD\u5199\u76D8\uFF09\u3002
-      const banExpire = a.banState === "rate" ? (Number(a.banResetAt || 0) > 0 ? Number(a.banResetAt) : Number(a.banCheckedAt || 0) + 6 * 36e5) : 0;
+      const banExpire = a.banState === "rate" ? (Number(a.banResetAt || 0) > 0 ? Number(a.banResetAt) : 0) : 0;
       const banStateEff = a.banState === "rate" && banExpire > 0 && banExpire <= Date.now() ? "" : (a.banState || "");
       if (a.banState === "rate" && banStateEff === "") {
         // \u987A\u624B\u628A\u8FC7\u671F\u7684\u9650\u6D41\u72B6\u6001\u4ECE KV \u91CC\u6D17\u6389\uFF0C\u4E0B\u6B21\u4E0D\u7528\u518D\u7B97
@@ -3392,7 +3608,7 @@ var WorkBuddy = (() => {
         if (t && t.refreshToken && t.refreshToken !== acct.refreshToken) {
           acct.refreshToken = t.refreshToken;
           acct.tokenRefreshedAt = Date.now();
-          await putAccount(env, acct);
+          await safePutAccount(env, acct);
         }
         const at = t.accessToken;
         row.fromCache = t.fromCache === true;
@@ -3482,7 +3698,7 @@ var WorkBuddy = (() => {
     const acct = await getAccount(env, id);
     if (!acct) return json2({ error: "\u8D26\u53F7\u4E0D\u5B58\u5728" }, 404);
     acct.label = label;
-    await putAccount(env, acct);
+    await safePutAccount(env, acct);
     const list = await listAccounts(env);
     await saveIndex(env, list.map((x) => x.id === id ? { ...x, label } : x));
     return json2({ ok: true, id, label });
@@ -3876,6 +4092,9 @@ function round2(v) {
 }
 __name(round2, "round2");
 __name2(round2, "round2");
+// 余额缓存 TTL：5 分钟。太短会让每次轮询都写 KV，把 1000 次/天的
+// 写入额度烧光，进而导致签到结果写不进库、索引无法自愈。
+const BAL_CACHE_TTL_MS = 3e5;
 function bjDateKey(ts) {
   return new Date((ts || Date.now()) + 8 * 36e5).toISOString().slice(0, 10);
 }
@@ -4690,7 +4909,12 @@ function formatReport(result, balances) {
       const remain = w.remain === null ? "?" : w.remain;
       const dateStr = fmtMd(w.exp);
       // \u4E0D\u80FD\u7528\u300Cw.days + \u5929\u540E\u300D\uFF1Adays \u73B0\u5728\u662F\u5C0F\u6570\uFF0C\u76F4\u63A5\u62FC\u4F1A\u51FA\u73B0\u300C14.37 \u5929\u540E\u300D\u8FD9\u79CD\u4E0D\u53EF\u8BFB\u7684\u6587\u6848
-      const dayStr = w.days === null ? "" : (w.days <= 0 ? fmtLeft(w.days) : fmtLeft(w.days) + "\u540E");
+      // 文案在发送那一刻生成，但剩余时间要从绝对到期时刻算：
+      // days 是余额快照里的舍入值（2 位小数 ≈ ±7 分钟），直接拼会报错。
+      const expMsNotify = (() => { const n = numOr(w.exp); return n ? (n > 1e12 ? n : n * 1e3) : 0; })();
+      const leftDays = expMsNotify ? (expMsNotify - Date.now()) / 864e5 : w.days;
+      const leftTxt = leftDays === null || leftDays === void 0 ? "" : fmtLeft(leftDays);
+      const dayStr = !leftTxt ? "" : (leftDays <= 0 ? leftTxt : leftTxt + "\u540E");
       let line = "   \xB7 " + w.platform + " " + w.label + " \u5269\u4F59" + remain + w.unit
         + " \xB7 \u6709" + w.total + w.unit + "\u5C06\u5728" + (dateStr || "?") + "\u5230\u671F"
         + (dayStr ? "\uFF08" + dayStr + "\uFF09" : "");
@@ -4719,7 +4943,7 @@ async function notifyRun(env, result) {
 }
 __name(notifyRun, "notifyRun");
 __name2(notifyRun, "notifyRun");
-var BUILD = "3.0.6";
+var BUILD = "3.0.9";
 var PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -5029,7 +5253,7 @@ var PAGE = `<!DOCTYPE html>
   .bal-scroll::-webkit-scrollbar-track{background:transparent}
   .bal-item{border-bottom:1px solid var(--line)}
   .bal-item:last-child{border-bottom:0}
-  .bal-row{display:grid;grid-template-columns:78px minmax(0,1fr) 118px 70px;gap:9px;align-items:center;
+  .bal-row{display:grid;grid-template-columns:66px minmax(0,1fr) 104px 64px;gap:9px;align-items:center;
            padding:10px 4px;font-size:13px;cursor:pointer;border-radius:8px}
   .bal-row:hover{background:var(--surface-2)}
   .bal-pf{font-family:var(--mono);font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:.1em;
@@ -5037,9 +5261,10 @@ var PAGE = `<!DOCTYPE html>
   .bal-nm{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
   .bal-rt{font-family:var(--mono);font-variant-numeric:tabular-nums;font-weight:700;text-align:right;white-space:nowrap;font-size:15px}
   .bal-rt small{font-size:9.5px;color:var(--dim);font-weight:600;margin-left:3px;letter-spacing:0}
-  .bal-ex{font-family:var(--mono);font-size:10.5px;color:var(--dim);text-align:right;white-space:nowrap}
+  .bal-ex{font-family:var(--mono);font-size:10.5px;color:var(--dim);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
   .bal-ex.warn{color:var(--warn)}
   .bal-ex.bad{color:var(--bad)}
+  .bal-sum{font-family:var(--mono);font-size:10.5px;color:var(--dim);padding:0 0 4px}
   .bal-det{padding:0 4px 10px 4px;display:grid;gap:3px}
   .bal-det[hidden]{display:none}
   .bal-pack{display:grid;grid-template-columns:minmax(0,1fr) 64px 76px;gap:8px;
@@ -5087,7 +5312,7 @@ var PAGE = `<!DOCTYPE html>
     .exp-head .eh-v{font-size:15px}
   }
   @media (max-width:600px){
-    .bal-row{grid-template-columns:58px minmax(0,1fr) 96px 58px;gap:6px;font-size:12.5px}
+    .bal-row{grid-template-columns:46px minmax(0,1fr) 72px 54px;gap:5px;font-size:12px}
     .bal-rt{font-size:13.5px}
   }
   .trend-grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(240px,1fr))}
@@ -5259,6 +5484,14 @@ var PAGE = `<!DOCTYPE html>
               <div class="err" id="traeQrErr"></div>
             </div>
             <div class="hint">\u626B\u7801\u8D70\u5B98\u7F51\u6296\u97F3\u6388\u6743\uFF0C\u8BBE\u5907\u5BC6\u94A5\u7531\u672C\u670D\u52A1\u73B0\u573A\u751F\u6210\u5E76\u52A0\u5BC6\u4FDD\u5B58\u3002\u5168\u7A0B\u65E0\u9700\u5728\u672C\u673A\u5B89\u88C5\u6216\u8FD0\u884C\u4EFB\u4F55\u4E1C\u897F\u3002</div>
+            <div class="card-head" style="margin-top:18px"><h2>\u5BFC\u5165\u4EE4\u724C \xB7 Trae</h2></div>
+            <div class="hint">\u9002\u7528\u4E8E\u5DF2\u5728\u522B\u5904\u767B\u5F55\u8FC7\u3001\u53EA\u6709 refreshToken \u7684\u8D26\u53F7\uFF08\u4F8B\u5982 DSH \u7684 <code>.trae-auth.cn.json</code>\uFF09\u3002\u7C98\u5165\u6574\u4E2A JSON \u6216\u5355\u7EAF\u4E00\u6BB5 refreshToken \u90FD\u53EF\u4EE5\uFF0C\u4E5F\u652F\u6301\u4E00\u6B21\u7C98\u591A\u4E2A\u3002</div>
+            <textarea id="traeTokText" class="tokarea" spellcheck="false" placeholder="{&quot;credentials&quot;:[{&quot;accountName&quot;:&quot;...&quot;,&quot;refreshToken&quot;:&quot;...&quot;}]}"></textarea>
+            <div class="row" style="margin-top:8px">
+              <button id="traeTokImport">\u5BFC\u5165\u8D26\u53F7</button>
+            </div>
+            <div class="err" id="traeTokErr"></div>
+            <div class="hint" id="traeTokStatus">\u5BFC\u5165\u540E\u8D26\u53F7\u4F1A\u8DDF\u626B\u7801\u8D26\u53F7\u4E00\u6837\u53C2\u4E0E\u7B7E\u5230\u4E0E\u9650\u6D41\u68C0\u6D4B\u3002</div>
           </div>
         </div>
       </div>
@@ -5337,6 +5570,9 @@ function tagTrae(a, now){
   if(a.lastState==='token_dead') return '<span class="tag t-bad">\u4EE4\u724C\u5931\u6548</span>';
   if(a.lastState==='pending' && a.ranToday) return '<span class="tag t-warn">\u5F85\u786E\u8BA4</span>';
   if(a.lastState==='error' && a.ranToday) return '<span class="tag t-bad">\u7B7E\u5230\u5931\u8D25</span>';
+  // 上游已签成功、但本地记录没写进去（KV 写入额度耗尽）。
+  // 这不是签到失败，必须区分，否则用户会反复去点签到。
+  if(a.saved===false && a.signedToday) return '<span class="tag t-warn">已签（未存）</span>';
   // unknown / 无 banState：探活没给出确定结论，如实显示「未检测」，
   // 绝不能落到「已签」——那会把限流、风控、探测失败全吞掉，用户看到的是一排绿。
   if(!a.hasKeys) return '<span class="tag t-warn">\u7F3A\u8BBE\u5907\u5BC6\u94A5</span>';
@@ -5356,7 +5592,14 @@ function banAgoText(ms){
 }
 function banHintTrae(a){
   if(banRateActive(a)){
-    if(!a.banResetAt) return '<div class="washint">\u5DF2\u9650\u6D41\uFF0C\u7B49\u5F85\u89E3\u9664</div>';
+    if(!a.banResetAt){
+      /* \u4E0A\u6E38\u6CA1\u7ED9\u65F6\u95F4\uFF08Trae 4011 \u7684\u5E38\u6001\uFF09\uFF1A\u4E0D\u80FD\u81EA\u5DF1\u7F16\u4E00\u4E2A\u5012\u8BA1\u65F6\uFF0C
+         \u4F46\u4E5F\u4E0D\u80FD\u53EA\u8BF4\u300C\u7B49\u5F85\u89E3\u9664\u300D\u2014\u2014\u90A3\u53E5\u8BDD\u4ECE\u6765\u4E0D\u53D8\uFF0C\u7528\u6237\u5206\u4E0D\u6E05\u5B83\u662F\u771F\u9650\u6D41\u8FD8\u662F\u9875\u9762\u5361\u4F4F\u4E86\u3002
+         \u6240\u4EE5\u628A\u300C\u4E0A\u6E38\u672A\u7ED9\u65F6\u95F4\u300D\u548C\u300C\u4E0A\u6B21\u63A2\u6D4B\u65F6\u95F4\u300D\u4E00\u8D77\u5199\u51FA\u6765\uFF0C\u5B83\u4EEC\u90FD\u662F\u53EF\u6838\u5B9E\u7684\u4E8B\u5B9E\u3002 */
+      var since = banAgoText(a.banCheckedAt);
+      return '<div class="washint">\u5DF2\u9650\u6D41\uFF08\u4E0A\u6E38\u672A\u7ED9\u51FA\u89E3\u9664\u65F6\u95F4\uFF09'
+        + (since ? '\u00B7 ' + since : '') + '</div>';
+    }
     return '<div class="washint">\u9650\u6D41\u81F3 ' + banTimeText(a.banResetAt)
       + '\uFF08\u7EA6 ' + banLeftText(a.banResetAt) + '\u540E\u89E3\u9650\uFF09</div>';
   }
@@ -5377,6 +5620,7 @@ function msgTrae(a){
   if(a.lastState==='token_dead') return a.lastMsg || '';
   if(a.lastState==='pending' && a.ranToday) return a.lastMsg || '';
   if(a.lastState==='error' && a.ranToday) return a.lastMsg || '';
+  if(a.saved===false && a.signedToday) return '上游已签到，但本地记录未保存（KV 写入额度耗尽）';
   return '';
 }
 
@@ -5384,8 +5628,10 @@ function msgTrae(a){
 function banRateActive(a){
   if(!a || a.banState !== 'rate') return false;
   var t = Number(a.banResetAt || 0);
-  /* \u4E0A\u6E38\u5076\u5C14\u4E0D\u7ED9 resetAt\uFF0C\u90A3\u5C31\u6309\u68C0\u6D4B\u65F6\u95F4\u515C\u5E95 6 \u5C0F\u65F6\uFF0C\u514D\u5F97\u6C38\u8FDC\u6302\u7740\u9650\u6D41 */
-  if(!t) t = Number(a.banCheckedAt || 0) + 6*3600e3;
+  /* \u53EA\u6709\u4E0A\u6E38\u7ED9\u51FA\u7684 resetAt \u5230\u70B9\u624D\u7B97\u89E3\u9664\u3002
+     \u4E0A\u6E38\u6CA1\u7ED9\u65F6\u95F4\uFF08Trae 4011 \u7684\u5E38\u6001\uFF09\u5C31\u4E00\u76F4\u6302\u7740\u9650\u6D41\uFF0C
+     \u76F4\u5230\u4E0B\u4E00\u6B21 bancheck \u771F\u63A2\u901A\u4E3A\u6B62\u3002\u4E0D\u80FD\u7528\u672C\u5730 6 \u5C0F\u65F6
+     \u8BA1\u65F6\u5668\u628A\u7EA2\u7AE0\u62B9\u6389\u2014\u2014\u90A3\u6B63\u662F\u300C\u88AB\u9650\u6D41\u4F46\u9875\u9762\u4E0D\u663E\u793A\u300D\u7684\u6210\u56E0\u3002 */
   if(!t) return true;
   return t > Date.now();
 }
@@ -5429,7 +5675,14 @@ function banLeftText(ms){
 }
 function banHintWb(a){
   if(banRateActive(a)){
-    if(!a.banResetAt) return '<div class="washint">\u5DF2\u9650\u6D41\uFF0C\u7B49\u5F85\u89E3\u9664</div>';
+    if(!a.banResetAt){
+      /* \u4E0A\u6E38\u6CA1\u7ED9\u65F6\u95F4\uFF08Trae 4011 \u7684\u5E38\u6001\uFF09\uFF1A\u4E0D\u80FD\u81EA\u5DF1\u7F16\u4E00\u4E2A\u5012\u8BA1\u65F6\uFF0C
+         \u4F46\u4E5F\u4E0D\u80FD\u53EA\u8BF4\u300C\u7B49\u5F85\u89E3\u9664\u300D\u2014\u2014\u90A3\u53E5\u8BDD\u4ECE\u6765\u4E0D\u53D8\uFF0C\u7528\u6237\u5206\u4E0D\u6E05\u5B83\u662F\u771F\u9650\u6D41\u8FD8\u662F\u9875\u9762\u5361\u4F4F\u4E86\u3002
+         \u6240\u4EE5\u628A\u300C\u4E0A\u6E38\u672A\u7ED9\u65F6\u95F4\u300D\u548C\u300C\u4E0A\u6B21\u63A2\u6D4B\u65F6\u95F4\u300D\u4E00\u8D77\u5199\u51FA\u6765\uFF0C\u5B83\u4EEC\u90FD\u662F\u53EF\u6838\u5B9E\u7684\u4E8B\u5B9E\u3002 */
+      var since = banAgoText(a.banCheckedAt);
+      return '<div class="washint">\u5DF2\u9650\u6D41\uFF08\u4E0A\u6E38\u672A\u7ED9\u51FA\u89E3\u9664\u65F6\u95F4\uFF09'
+        + (since ? '\u00B7 ' + since : '') + '</div>';
+    }
     return '<div class="washint">\u9650\u6D41\u81F3 ' + banTimeText(a.banResetAt)
       + '\uFF08\u7EA6 ' + banLeftText(a.banResetAt) + '\u540E\u89E3\u9650\uFF09</div>';
   }
@@ -5831,6 +6084,8 @@ function runAll(){
         if(r.error){ lines.push(API_URL.name[k] + ': ' + r.error); return; }
         (r.results || []).forEach(function(x){
           if(x.state==='error' || x.state==='token_dead') lines.push(x.label + ': ' + x.msg);
+          // 上游签到成功但本地没存下来：必须告知，否则刷新后记录会「消失」。
+          else if(x.saved===false) lines.push(x.label + ': 已签到，但本地记录未保存（KV 写入额度耗尽，明天自动恢复）');
         });
       });
       if(lines.length){
@@ -6028,6 +6283,80 @@ var BAL_NAME = { trae:'Trae', wb:'WorkBuddy' };
 // \u9875\u9762\u4FA7\u7684\u5269\u4F59\u65F6\u95F4\u683C\u5F0F\u5316\u3002
 // worker \u4FA7\u4E5F\u6709\u4E00\u4EFD fmtLeft\uFF08\u901A\u77E5\u6587\u672C\u7528\uFF09\uFF0C\u4F46\u90A3\u4E2A\u5728\u6A21\u5757\u4F5C\u7528\u57DF\uFF0C
 // \u8FD9\u91CC\u662F\u6D4F\u89C8\u5668\u91CC\u6267\u884C\u7684\u811A\u672C\uFF0C\u5FC5\u987B\u81EA\u5DF1\u5B9A\u4E49\u4E00\u4EFD\u3002\u4E24\u8FB9\u884C\u4E3A\u5FC5\u987B\u4E00\u81F4\u3002
+/* ---------------- 剩余时间：必须从绝对到期时间戳实时算 ----------------
+ * 服务端返回的 days 是「算那一刻」的静态快照，还被舍入到 2 位小数（±7 分钟误差）。
+ * 页面挂着不动时它永远不会走：03:28 打开看到「剩余 14 天 3 小时」，05:00 还是这句。
+ * 所以只要行/包带着到期时间戳（expireAt / exp），就用它和 Date.now() 现算；
+ * 只有拿不到时间戳时才退回服务端的 days。 */
+function expMs(exp){
+  var n = Number(exp);
+  if(!n || !isFinite(n)) return 0;
+  // 上游有的给秒、有的给毫秒：1e12 是分界（2001-09 之后的毫秒值都大于它）
+  return n > 1e12 ? n : n * 1e3;
+}
+
+// 剩余毫秒 → 真实可读文案。向下取整到分钟：剩余时间宁少报不多报。
+function fmtLeftMs(ms){
+  if(typeof ms !== 'number' || !isFinite(ms)) return '';
+  if(ms <= 0) return '已过期';
+  var totalMin = Math.floor(ms / 60000);
+  var d = Math.floor(totalMin / 1440);
+  var h = Math.floor((totalMin % 1440) / 60);
+  var m = totalMin % 60;
+  if(d > 365) return '长期';
+  if(d >= 1) return h ? (d + ' 天 ' + h + ' 小时') : (d + ' 天');
+  if(h >= 1) return m ? (h + ' 小时 ' + m + ' 分') : (h + ' 小时');
+  if(m >= 1) return m + ' 分钟';
+  return '即将到期';
+}
+
+// 某个到期时刻的实时剩余文案；拿不到时间戳返回空串
+function leftOf(exp){
+  var t = expMs(exp);
+  if(!t) return '';
+  return fmtLeftMs(t - Date.now());
+}
+
+// 账号行的实时剩余文案；返回 null 表示没有到期时间戳，交给上层兜底
+// 两个到期时刻 -> 紧凑区间文案（左=开始掉分，右=彻底归零）。
+// 单位统一成「天」，否则「18 天 7 小时->30 天 19 小时」会把余额行撑破。
+// 毫秒 -> 单一「N 天」文案。行内只放一个数，详情放展开区。
+function shortDays(ms){
+  if(typeof ms !== 'number' || !isFinite(ms)) return '';
+  var d = Math.floor(ms / 864e5);
+  if(d >= 1) return d + ' 天';
+  return fmtLeftMs(ms);
+}
+
+function compactSpan(earlyMs, lateMs){
+  var e = Math.floor(earlyMs / 864e5);
+  var l = Math.floor(lateMs / 864e5);
+  var eTxt = e >= 1 ? (e + ' 天') : fmtLeftMs(earlyMs);
+  var lTxt = l >= 1 ? (l + ' 天') : fmtLeftMs(lateMs);
+  if(eTxt === lTxt) return lTxt;
+  return eTxt + '→' + lTxt;
+}
+
+function liveExpText(r){
+  var t = expMs(r && r.expireAt);
+  if(!t) return null;
+  var ms = t - Date.now();
+  var days = ms / 864e5;
+  if(days <= 0) return ['已过期', ' bad'];
+  if(days > 365) return ['长期', ''];
+  var tier = '';
+  if(days <= 3) tier = ' bad';
+  else if(days <= 15) tier = ' warn';
+  var txt = shortDays(ms);
+  var lt = expMs(r && r.lastExpireAt);
+  if(lt){
+    var lms = lt - Date.now(), ldays = lms / 864e5;
+    // 一年内还有更晚的一批：写成区间，两头都不骗人
+    if(ldays > days + 0.05 && ldays <= 365) return [shortDays(ms), tier];
+  }
+  return [txt, tier];
+}
+
 function fmtLeft(days){
   if(typeof days !== 'number' || !isFinite(days)) return '';
   if(days <= 0) return '\u5DF2\u8FC7\u671F';
@@ -6053,11 +6382,10 @@ function balNum(v){
 function balDate(r){
   if(!r.expireAt) return '';
   if(typeof r.expireAt === 'number'){
-    var d = new Date(r.expireAt);
-    var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
+
     // \u5230\u671F\u65F6\u95F4\u8981\u5E26\u65F6\u5206\uFF1A\u53EA\u7ED9\u65E5\u671F\u65F6\uFF0C\u7528\u6237\u5F88\u96BE\u5224\u65AD\u300C\u4ECA\u5929\u5230\u671F\u300D\u5230\u5E95\u662F\u4ECA\u5929\u51E0\u70B9\uFF0C
     // \u800C\u771F\u6B63\u5F71\u54CD\u53EF\u7528\u6027\u7684\u5C31\u662F\u90A3\u4E2A\u65F6\u5206\u3002
-    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+    return bjDateTime(r.expireAt);
   }
   return String(r.expireAt).slice(0, 16);
 }
@@ -6068,9 +6396,7 @@ function balLastDate(r){
   var v = r && r.lastExpireAt;
   if(!v) return '';
   if(typeof v === 'number'){
-    var d = new Date(v);
-    var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
-    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+    return bjDateTime(v);
   }
   return String(v).slice(0, 16);
 }
@@ -6080,6 +6406,9 @@ function balLastDate(r){
 // \u65F6\u95F4\u5FC5\u987B\u662F\u771F\u5B9E\u5269\u4F59\uFF08\u5929+\u5C0F\u65F6\uFF09\uFF0C\u4E0D\u80FD\u518D\u53D6\u6574\u6210\u6574\u5929\uFF1A
 // \u539F\u6765 Math.ceil \u628A 14.37 \u5929\u8BF4\u6210\u300C\u5269 15 \u5929\u300D\uFF0C\u7528\u6237\u6309 15 \u5929\u6392\u8BA1\u5212\uFF0C\u7B2C 15 \u5929\u4E00\u65E9\u79EF\u5206\u5C31\u6CA1\u4E86\u3002
 function balExpText(r){
+  // 有绝对到期时刻就以「现在」为准，服务端的 days 只做兜底
+  var live = liveExpText(r);
+  if(live) return live;
   var d = (typeof r.days === 'number' && isFinite(r.days)) ? r.days : null;
   var ld = (typeof r.lastDays === 'number' && isFinite(r.lastDays)) ? r.lastDays : null;
   if(d !== null && d <= 0) return ['\u5DF2\u8FC7\u671F', ' bad'];
@@ -6108,20 +6437,46 @@ function aliveIds(k){
 
 function balToggle(el){
   var det = el && el.nextElementSibling;
-  if(det && det.className === 'bal-det') det.hidden = !det.hidden;
+  if(det && det.className === 'bal-det'){
+    det.hidden = !det.hidden;
+    // 记下展开状态：定时重算剩余时间会重建 innerHTML，不能把用户展开的明细收起来
+    var k = (el && el.dataset && el.dataset.k) || '';
+    if(k){
+      state.balOpen = state.balOpen || {};
+      if(det.hidden) delete state.balOpen[k]; else state.balOpen[k] = 1;
+    }
+  }
 }
+
 
 /* ---------------- 绉垎鍒版湡鎻愰啋锛堟寜鍖呭垪鍑猴級 ---------------- */
 var EXPIRY_DAYS_UI = 15;
 var EXPIRY_URGENT_DAYS = 3;
 var EXPIRY_SOON_DAYS = 15;
 
+// 到期时刻是绝对值，展示必须固定按 UTC+8，不能跟着客户端时区漂。
+// 原来用 getHours()/getDate()：浏览器在 UTC 时所有到期时间都会早 8 小时。
+function bjParts(ms){
+  var d = new Date(Number(ms) + 8 * 36e5);
+  var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
+  return { y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(),
+    hh: d.getUTCHours(), mm: d.getUTCMinutes(), p2: p2 };
+}
+function bjDateTime(ms){
+  var t = bjParts(ms);
+  return t.y + '-' + t.p2(t.m) + '-' + t.p2(t.d) + ' ' + t.p2(t.hh) + ':' + t.p2(t.mm);
+}
+function bjTime(ms){
+  var t = bjParts(ms);
+  return t.p2(t.hh) + ':' + t.p2(t.mm);
+}
+
 function fmtMdLocal(ts){
   if(!ts) return "";
-  var ms = (typeof ts === "number" && ts < 1e12) ? ts * 1000 : ts;
-  var d = new Date(ms);
-  if(isNaN(d.getTime())) return "";
-  return (d.getMonth() + 1) + "\u6708" + d.getDate() + "\u65E5";
+  var ms = expMs(ts);
+  if(!ms) return "";
+  var t = bjParts(ms);
+  return t.m + "\u6708" + t.d + "\u65E5";
 }
 
 function renderExpiry(d){
@@ -6141,10 +6496,17 @@ function renderExpiry(d){
          && typeof r.days === 'number'){
         list = [{ name: String(r.note || 'credits'), left: r.remain, days: r.days, exp: r.expireAt }];
       }
+      // 拿不到 packs 但有绝对到期时刻的账号：同样按实时值判断
+      if(!list.length && expMs(r.expireAt) && typeof r.remain === 'number' && r.remain > 0){
+        list = [{ name: String(r.note || 'credits'), left: r.remain, days: null, exp: r.expireAt }];
+      }
       list.forEach(function(pk){
         if(!pk) return;
         var left = Number(pk.left);
-        var days = (typeof pk.days === 'number' ? pk.days : null);
+        // 有绝对到期时刻就以「现在」为准：快照里的 days 会过期，也会因 2 位小数舍入而失真
+        var e = pk.exp || r.expireAt;
+        var ems = expMs(e);
+        var days = ems ? (ems - Date.now()) / 864e5 : (typeof pk.days === 'number' ? pk.days : null);
         if(!(left > 0)) return;
         if(days === null || days > EXPIRY_DAYS_UI) return;
         packs.push({
@@ -6186,6 +6548,10 @@ function renderExpiry(d){
   h += '<div class="exp-lines">';
   packs.slice(0, 14).forEach(function(x){
     var tier = "t-gray", whenTxt = "";
+    // 有绝对到期时刻就按毫秒现算：绕回「天数」再格式化会因浮点往返差一分钟。
+    var xms = expMs(x.exp);
+    if(xms) x.days = (xms - Date.now()) / 864e5;
+    var leftTxt = xms ? shortDays(xms - Date.now()) : fmtLeft(x.days);
     // days \u73B0\u5728\u662F\u5E26\u5C0F\u6570\u7684\u771F\u5B9E\u5929\u6570\uFF0C\u5206\u6863\u5FC5\u987B\u7528\u9608\u503C\u5224\u65AD\uFF0C
     // \u4E0D\u80FD\u518D\u7528 x.days === 0\uFF08\u5C0F\u6570\u5929\u6C38\u8FDC\u78B0\u4E0D\u5230 0\uFF09\uFF0C\u5426\u5219\u300C\u4ECA\u5929\u5230\u671F\u300D\u6C38\u8FDC\u4E0D\u4F1A\u51FA\u73B0\u3002
     if(x.days <= 0){
@@ -6193,15 +6559,15 @@ function renderExpiry(d){
       whenTxt = "\u5DF2\u8FC7\u671F";
     } else if(x.days < 1){
       tier = "t-red";
-      whenTxt = fmtLeft(x.days) + "\u540E\u5230\u671F";
+      whenTxt = leftTxt + "\u540E\u5230\u671F";
     } else if(x.days <= EXPIRY_URGENT_DAYS){
       tier = "t-red";
-      whenTxt = fmtLeft(x.days) + "\u540E\u5230\u671F";
+      whenTxt = leftTxt + "\u540E\u5230\u671F";
     } else if(x.days <= EXPIRY_SOON_DAYS){
       tier = "t-orange";
-      whenTxt = fmtLeft(x.days) + "\u540E\u5230\u671F";
+      whenTxt = leftTxt + "\u540E\u5230\u671F";
     } else {
-      whenTxt = fmtLeft(x.days) + "\u540E\u5230\u671F";
+      whenTxt = leftTxt + "\u540E\u5230\u671F";
     }
     var ds = fmtMdLocal(x.exp);
     h += '<div class="exp-pk ' + tier + '">';
@@ -6259,7 +6625,7 @@ function renderBal(d){
   });
   top.innerHTML = topHtml;
   // \u65F6\u95F4\u6233\u5148\u5199\uFF0C\u4E0D\u80FD\u8DDF\u7740\u4E0B\u9762\u7684\u63D0\u524D return \u4E00\u8D77\u88AB\u8DF3\u8FC7
-  if($('#balMeta')) $('#balMeta').textContent = (d && d.at) ? ('\u66F4\u65B0 ' + new Date(d.at).toTimeString().slice(0,5)) : '\u2014';
+  if($('#balMeta')) $('#balMeta').textContent = (d && d.at) ? ('\u66F4\u65B0 ' + bjTime(d.at)) : '\u2014';
   if(!rows.length){ list.innerHTML = '<div class="tempty">\u6CA1\u6709\u8D26\u53F7</div>'; return; }
   var html = '';
   rows.forEach(function(x){
@@ -6275,15 +6641,25 @@ function renderBal(d){
       + (balDate(r) ? '\u6700\u65E9\u4E00\u6279 ' + balDate(r) + ' \u5230\u671F' : '\u65E0\u5230\u671F\u4FE1\u606F')
       + (balLastDate(r) && balLastDate(r) !== balDate(r) ? '\uFF1B\u4E00\u5E74\u5185\u6700\u665A ' + balLastDate(r) : '')
       + (r.longTerm > 0 ? '\uFF1B\u957F\u671F\u4E0D\u5230\u671F ' + balNum(r.longTerm) : '');
+    // 展开区先给一行摘要：行内只显示天数，精确时间和日期放这里
+    var detSum = '';
+    if(balDate(r)){
+      var sumTxt = '最早 ' + balDate(r);
+      if(balLastDate(r) && balLastDate(r) !== balDate(r)) sumTxt += ' · 最晚 ' + balLastDate(r);
+      detSum = '<div class="bal-sum">' + esc(sumTxt) + '</div>';
+    }
     var packHtml = '';
     (r.packs || []).forEach(function(p){
       if(!p || typeof p !== 'object') return;
-      var pd = (typeof p.days === 'number' && isFinite(p.days)) ? fmtLeft(p.days) : '';
+      var pd = leftOf(p.exp) || ((typeof p.days === 'number' && isFinite(p.days)) ? fmtLeft(p.days) : '');
       packHtml += '<div class="bal-pack"><span>' + esc(p.name || '\u79EF\u5206\u5305') + '</span><b>' + esc(balNum(p.left)) + '</b><span>' + pd + '</span></div>';
     });
-    var det = packHtml ? '<div class="bal-det" hidden>' + packHtml + '</div>' : '';
+    var openKey = x.pf + '|' + (r.id || r.label || '');
+    var isOpen = !!(state.balOpen && state.balOpen[openKey]);
+    var detBody = detSum + packHtml;
+    var det = detBody ? ('<div class="bal-det"' + (isOpen ? '' : ' hidden') + '>' + detBody + '</div>') : '';
     html += '<div class="bal-item">'
-      + '<div class="bal-row" onclick="balToggle(this)">'
+      + '<div class="bal-row" data-k="' + esc(x.pf + '|' + (r.id || r.label || '')) + '" onclick="balToggle(this)">'
       + '<span class="bal-pf">' + BAL_NAME[x.pf] + '</span>'
       + '<span class="bal-nm" title="' + esc(r.label || '') + '">' + esc(r.label || '') + '</span>'
       + '<span class="bal-rt">' + (val === null ? '\u2014' : esc(balNum(val)))
@@ -6294,10 +6670,32 @@ function renderBal(d){
   list.innerHTML = html;
 }
 
+/* 剩余时间必须自己往下走：页面挂着不动时，「剩余 14 天 3 小时」不能停在打开那一刻。
+ * 这里只按绝对到期时间戳重算文案，不发网络请求，也不改余额数字。 */
+setInterval(function(){
+  if(!state.tok || !state.balLast) return;
+  renderBal(state.balLast);
+  renderExpiry(state.balLast);
+}, 15000);
+
+/* 光让文案自己走还不够：余额本身也会变（签到到账、自己用了积分）。
+ * 每分钟静默拉一次，服务端 30 秒缓存兜住上游压力。
+ * 只在页面可见时拉——后台标签页没必要打接口。 */
+setInterval(function(){
+  if(!state.tok) return;
+  if(document.visibilityState && document.visibilityState !== 'visible') return;
+  loadBal();
+}, 60000);
+
+/* 从后台切回来立刻对齐一次，别让用户看到回来那一刻的旧数字 */
+document.addEventListener('visibilitychange', function(){
+  if(document.visibilityState === 'visible' && state.tok) loadBal();
+});
+
 function loadBal(force){
   if(!state.tok) return;
   return api('/api/balance' + (force ? '?force=1' : ''))
-    .then(function(d){ renderBal(d); renderExpiry(d); })
+    .then(function(d){ state.balLast = d; renderBal(d); renderExpiry(d); })
     .catch(function(){});
 }
 
@@ -6372,6 +6770,34 @@ function claimTrae(){
 $('#traeQr').onclick = startTraeQr;
 
 $('#traeQrClaim').onclick = claimTrae;
+
+/** 导入只有 refreshToken 的账号（DSH 的 .trae-auth.cn.json 等） */
+function importTraeToken(){
+  var btn = $('#traeTokImport');
+  var txt = ($('#traeTokText') || {}).value || '';
+  txt = txt.trim();
+  if(!txt || btn.disabled) return;
+  $('#traeTokErr').textContent = '';
+  btn.disabled = true; btn.textContent = '\u5BFC\u5165\u4E2D\u2026';
+  api('/trae/api/import-token', { method:'POST', body: JSON.stringify({ text: txt }) })
+    .then(function(d){
+      var rows = (d && d.results) || [];
+      var okRows = rows.filter(function(r){ return r && r.ok; });
+      var badRows = rows.filter(function(r){ return r && !r.ok; });
+      if(!okRows.length){
+        $('#traeTokErr').textContent = (badRows[0] && badRows[0].error) || '\u6CA1\u5BFC\u5165\u4EFB\u4F55\u8D26\u53F7';
+      }else{
+        $('#traeTokStatus').textContent = '\u5DF2\u5BFC\u5165 ' + okRows.length + ' \u4E2A\u8D26\u53F7\uFF1A' + okRows.map(function(r){ return r.label; }).join('\u3001');
+        if(badRows.length) $('#traeTokErr').textContent = badRows.length + ' \u6761\u672A\u5BFC\u5165\uFF1A' + (badRows[0].error || '');
+        $('#traeTokText').value = '';
+        return load('trae');
+      }
+    })
+    .catch(function(e){ $('#traeTokErr').textContent = String(e.message || e); })
+    .then(function(){ btn.disabled = false; btn.textContent = '\u5BFC\u5165\u8D26\u53F7'; });
+}
+
+if($('#traeTokImport')) $('#traeTokImport').onclick = importTraeToken;
 
 /* \u7C98\u4E0A\u5C31\u76F4\u63A5\u7ED1\u5B9A\uFF0C\u7701\u6389\u518D\u70B9\u4E00\u6B21\u6309\u94AE */
 $('#traeQrUrl').addEventListener('paste', function(){
@@ -7078,9 +7504,8 @@ var worker_default = {
         const force = url.searchParams.get("force") === "1";
         const allRun = await runAll(env, url.origin, force);
         ctx.waitUntil(selfCall(env, url.origin, "/api/snapshot", {}).catch(() => null));
-        // 签到完顺手排一次封禁：每个账号一次独立调用，不占本次配额
-        ctx.waitUntil(selfCall(env, url.origin, "/api/bancheck", {}).catch(() => null));
-        ctx.waitUntil(selfCall(env, url.origin, "/trae/api/bancheck", {}).catch(() => null));
+        // 封禁检测不再随签到自动触发：它会对每个账号打一次上游试探，
+        // 既慢又会拉高风控概率。改为只在用户点「检测封禁」时才跑。
         return json(allRun);
       }
       if (path === "/api/bancheck" && method === "POST") {
@@ -7140,16 +7565,31 @@ var worker_default = {
       if (path === "/api/balance" && method === "GET") {
         const auth = requireAdmin(request, env);
         if (!auth.ok) return auth.res;
-        const cRaw = env.KV ? await env.KV.get("bal:cache") : null;
-        if (cRaw && url.searchParams.get("force") !== "1") {
+        // 余额快照放 Cache API，不放 KV：
+        // KV 免费版每天只有 1000 次写 + 1000 次 list，而余额每变一次
+        // 就要写一次，前端还在轮询——写到后面就把额度烧完，
+        // 连签到结果都写不进库。Cache API 不计入 KV 额度。
+        var cachedObj = null;
+        var cacheKey = null;
+        try {
+          cacheKey = new Request(new URL("/__bal-cache", url.origin).toString());
+          const hit = await caches.default.match(cacheKey);
+          if (hit) cachedObj = await hit.json();
+        } catch {
+          cachedObj = null;
+        }
+        if (cachedObj && url.searchParams.get("force") !== "1") {
+          if (cachedObj.at && Date.now() - cachedObj.at < BAL_CACHE_TTL_MS) return json(cachedObj);
+        }
+        const bal = await balancesOf(env);
+        if (cacheKey) {
           try {
-            const c = JSON.parse(cRaw);
-            if (c && c.at && Date.now() - c.at < 12e4) return json(c);
+            ctx.waitUntil(caches.default.put(cacheKey, new Response(JSON.stringify(bal), {
+              headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "max-age=" + Math.floor(BAL_CACHE_TTL_MS / 1e3) }
+            })));
           } catch {
           }
         }
-        const bal = await balancesOf(env);
-        if (env.KV) ctx.waitUntil(env.KV.put("bal:cache", JSON.stringify(bal)).catch(() => null));
         return json(bal);
       }
       if (path === "/api/update/check" && method === "GET") {
@@ -7272,48 +7712,29 @@ var worker_default = {
   /**
    * Cloudflare Cron Trigger。
    *
-   * 两条触发器，靠 event.cron 分流：
-   *   - "10 0 * * *"（每天 08:10 北京）→ 签到 + 快照 + 封禁检测
-   *   - "7 * * * *"（每小时 07 分）   → 只做封禁检测
+   * 只保留一条触发器："10 0 * * *"（每天 08:10 北京）→ 签到 + 快照。
    *
-   * 为什么要单独一条每小时触发器：限流是随时发生的，不是每天 08:10 才发生。
-   * 之前封禁检测只挂在 /api/run-all（用户点「一键签到」）上，cron 从不跑它，
-   * 所以「已经被限流」和「页面显示正常」可以并存一整天 —— 这就是用户报的那个 bug。
-   * 每小时探测一次，最坏情况下页面状态滞后不超过一小时。
+   * 封禁检测已从 cron 彻底移出：它会对每个账号打一次上游试探，
+   * 每小时一轮既慢又拉高风控概率，改为只在用户点「检测封禁」时才跑。
    */
   async scheduled(event, env, ctx) {
-    const cronExpr = String((event && event.cron) || "");
-    // 非签到时段的触发器：只探测封禁，不碰签到（签到有幂等键，但没必要每小时内打上游）
-    const banOnly = cronExpr !== "" && cronExpr !== "10 0 * * *";
     ctx.waitUntil(
       (async () => {
         try {
-          if (!banOnly) {
-            // 幂等短路：今天已完成就不再跑签到（避免无谓的上游请求），
-            // 但快照必须照写 —— 否则曲线会断档，历史积累不起来。
-            let alreadyDone = false;
-            if (env.KV) {
-              const done = await env.KV.get("daydone:" + bjDateKey(Date.now())).catch(() => null);
-              alreadyDone = !!done;
-            }
-            if (alreadyDone) {
-              console.log("cron: today already done, snapshot only");
-            } else {
-              const cronResult = await runAll(env, "https://cron.internal", false);
-              console.log("cron done:", JSON.stringify({ at: cronResult && cronResult.at, notifyError: cronResult && cronResult.notifyError || null }));
-            }
-            await selfCall(env, "https://cron.internal", "/api/snapshot", {});
+          // 幂等短路：今天已完成就不再跑签到（避免无谓的上游请求），
+          // 但快照必须照写 —— 否则曲线会断档，历史积累不起来。
+          let alreadyDone = false;
+          if (env.KV) {
+            const done = await env.KV.get("daydone:" + bjDateKey(Date.now())).catch(() => null);
+            alreadyDone = !!done;
           }
-          // 封禁检测必须独立于签到：限流是随时发生的，跟今天签没签到毫无关系。
-          // 之前只挂在 /api/run-all 上，用户不点「一键签到」就永远不检测 ——
-          // 这正是「明明被限流，页面却显示正常」的根因。
-          // 两个平台各排一次，用 waitUntil 并行，不阻塞快照。
-          const bc = await Promise.all([
-            selfCall(env, "https://cron.internal", "/api/bancheck", {}).catch((e) => ({ error: String(e && e.message || e) })),
-            selfCall(env, "https://cron.internal", "/trae/api/bancheck", {}).catch((e) => ({ error: String(e && e.message || e) }))
-          ]);
-          const brief = bc.map((r) => (r && r.error ? "err:" + r.error : (Array.isArray(r) ? r.length + "acct" : "ok")));
-          console.log("cron bancheck:", JSON.stringify(brief));
+          if (alreadyDone) {
+            console.log("cron: today already done, snapshot only");
+          } else {
+            const cronResult = await runAll(env, "https://cron.internal", false);
+            console.log("cron done:", JSON.stringify({ at: cronResult && cronResult.at, notifyError: cronResult && cronResult.notifyError || null }));
+          }
+          await selfCall(env, "https://cron.internal", "/api/snapshot", {});
         } catch (err) {
           console.log("cron failed:", String(err && err.message || err));
         }
