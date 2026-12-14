@@ -39,17 +39,17 @@ WorkBuddy和trae限流和账号封禁部分代码来自
 
 > **一键部署（推荐）：**
 
-**固定版本（推荐，本次发布 = v3.0.9）：**
+**固定版本（推荐，本次发布 = v3.0.10）：**
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/king78big/workbuddy-checkin-live/tree/release-v3.0.9)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/king78big/workbuddy-checkin-live/tree/release-v3.0.10)
 
-上面这个按钮拉的是 `release-v3.0.9` 分支，内容锁死在本版本，上游后续改动不会影响你部署出来的东西。
+上面这个按钮拉的是 `release-v3.0.10` 分支，内容锁死在本版本，上游后续改动不会影响你部署出来的东西。
 
 想始终跟最新代码（含之后的修复）就用这个：
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/king78big/workbuddy-checkin-live)
 
-> 两个按钮现在部署出来的东西完全一样（`release-v3.0.9` 与 `main` 指向同一个提交），区别只在于固定版本按钮把代码钉住，不会随仓库后续变化。
+> 两个按钮现在部署出来的东西完全一样（`release-v3.0.10` 与 `main` 指向同一个提交），区别只在于固定版本按钮把代码钉住，不会随仓库后续变化。
 
 点上面的按钮 → 登录 Cloudflare → 填 `ADMIN_TOKEN`（页面登录密码）、`MASTER_KEY`（加密密钥，下方有生成方法）和 `GH_PAT`（双通道，可选）→ 部署完成。KV 命名空间会**自动创建并绑定**，不用手动建。
 
@@ -388,6 +388,14 @@ Cloudflare Cron **只认 UTC**，换算为 **北京时间 = UTC + 8**。`wrangle
 
 ## 变更日志
 
+### v3.0.10
+
+- **修复：余额主行的「剩余 N 天」终于等于真实可用时间。** v3.0.9 的变更日志写的是「主行给全部积分彻底归零的时间」，但代码里 `liveExpText()` 仍然拿最早一批的 `expireAt` 去算，`lastExpireAt` 算出来又被丢掉。结果一个 1159.39 分的账号（其中 9.39 分 17.5 天后到期、1150 分 30 天后才到期）主行显示「17 天」，和实际能用到 30 天对不上。现在主行一律取 `lastExpireAt`（一年内最晚一批还有余额的包），算出来就是 30 天；没时间戳的老快照走 `lastDays` 兜底，也不会再退回最早一批。
+- **修复：兜底路径把「最早一批」当成了全部积分到期。** `balExpText()` 在没有绝对时间戳时会退回服务端的 `days`（最早一批），现在改为优先用 `lastDays`，并且不再拼「17 天→30 天」这种把主行撑破的区间——行内只留一个数，`最早 / 最晚` 两个时刻放展开区与悬浮提示里。
+- **修复：在线演示页（GitHub Pages）口径同步，并自己往下走。** 演示页的 `balance()` 之前没有 `lastDays / lastExpireAt`，主行永远显示最早一批；现在按每包最晚到期时间补出 `lastDays`，并且加了 15 秒定时器按绝对时间戳重算文案——页面挂着不动时天数会继续减少，不再停在打开那一刻。
+- 新增 `tools/test-expiry-text.mjs`：直接从 `worker.js` 里抠出真实函数做断言（真实账号、单批、紧急/预警档、全过期、长期、老快照、秒级时间戳等 11 项），防止这条口径再被改回去。
+- 版本号 / `BUILD` 常量均为 `3.0.10`。
+
 ### v3.0.9
 
 - **修复：剩余积分时间不再是「最早一批到期」而是真实可用时间。** 积分是分批到期的（例如某账号共 1159.9 分，其中只有 9.88 分在 18 天后到期，剩下 1150 分要 30 天后才到期）。以前主行直接写最早那批的倒计时，看上去像「18 天后积分全没了」。现在主行给的是**全部积分彻底归零的时间**，展开区同时列出「最早 2027-01-01 19:24 · 最晚 2027-01-14 08:10」，两个时刻都摆出来，谁也不骗。
@@ -410,6 +418,6 @@ Cloudflare Cron **只认 UTC**，换算为 **北京时间 = UTC + 8**。`wrangle
 
 - GitHub 仓库：https://github.com/king78big/workbuddy-checkin-live
 - **在线演示（GitHub Pages，纯前端模拟）：https://king78big.github.io/workbuddy-checkin-live/**
-- 当前版本：v3.0.9（`package.json` 的 `version` 与页面 `BUILD` 常量）
-- 本版发布：https://github.com/king78big/workbuddy-checkin-live/releases/tag/v3.0.9
+- 当前版本：v3.0.10（`package.json` 的 `version` 与页面 `BUILD` 常量）
+- 本版发布：https://github.com/king78big/workbuddy-checkin-live/releases/tag/v3.0.10
 - 历史版本：v2.0.0（https://github.com/king78big/workbuddy-checkin-live/releases/tag/v2.0.0）
