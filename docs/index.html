@@ -302,7 +302,7 @@
   .bal-scroll::-webkit-scrollbar-track{background:transparent}
   .bal-item{border-bottom:1px solid var(--line)}
   .bal-item:last-child{border-bottom:0}
-  .bal-row{display:grid;grid-template-columns:78px minmax(0,1fr) 118px 70px;gap:9px;align-items:center;
+  .bal-row{display:grid;grid-template-columns:66px minmax(0,1fr) 104px 64px;gap:9px;align-items:center;
            padding:10px 4px;font-size:13px;cursor:pointer;border-radius:8px}
   .bal-row:hover{background:var(--surface-2)}
   .bal-pf{font-family:var(--mono);font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:.1em;
@@ -310,9 +310,10 @@
   .bal-nm{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
   .bal-rt{font-family:var(--mono);font-variant-numeric:tabular-nums;font-weight:700;text-align:right;white-space:nowrap;font-size:15px}
   .bal-rt small{font-size:9.5px;color:var(--dim);font-weight:600;margin-left:3px;letter-spacing:0}
-  .bal-ex{font-family:var(--mono);font-size:10.5px;color:var(--dim);text-align:right;white-space:nowrap}
+  .bal-ex{font-family:var(--mono);font-size:10.5px;color:var(--dim);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
   .bal-ex.warn{color:var(--warn)}
   .bal-ex.bad{color:var(--bad)}
+  .bal-sum{font-family:var(--mono);font-size:10.5px;color:var(--dim);padding:0 0 4px}
   .bal-det{padding:0 4px 10px 4px;display:grid;gap:3px}
   .bal-det[hidden]{display:none}
   .bal-pack{display:grid;grid-template-columns:minmax(0,1fr) 64px 76px;gap:8px;
@@ -420,7 +421,7 @@
       <div class="brand">
         <span class="mark"><svg viewBox="0 0 24 24"><path d="M4.5 12.6l4.6 4.6L19.5 6.8"/></svg></span>
         <div>
-          <div class="eyebrow">Daily Check-in <span class="ver">3.0.6</span></div>
+          <div class="eyebrow">Daily Check-in <span class="ver">3.0.9</span></div>
           <h1>签到控制台</h1>
         </div>
       </div>
@@ -1122,17 +1123,65 @@ function balDate(r){
   if(typeof r.expireAt === 'number'){
     var d = new Date(r.expireAt);
     var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
-    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
+    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
   }
-  return String(r.expireAt).slice(0, 10);
+  return String(r.expireAt).slice(0, 16);
 }
 
-function balExpText(r){
-  if(typeof r.days === 'number'){
-    if(r.days < 0) return ['已过期', ' bad'];
-    if(r.days > 365) return ['长期', ''];
-    return ['剩 ' + r.days + ' 天', r.days <= 15 ? ' warn' : ''];
+// 真实剩余时间文案：天+小时 / 小时+分 / 分钟。
+// 后端 days 已改为带小数的真实天数（不再 ceil），这里必须拆出小时和分钟，
+// 否则会显示成「剩 14.37 天」这种没法用的数字。
+function balLastDate(r){
+  var v = r && r.lastExpireAt;
+  if(!v) return '';
+  if(typeof v === 'number'){
+    var d = new Date(v);
+    var p2 = function(n){ return (n < 10 ? '0' : '') + n; };
+    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
   }
+  return String(v).slice(0, 16);
+}
+function fmtLeft(days){
+  if(typeof days !== 'number' || !isFinite(days)) return '';
+  if(days <= 0) return '已过期';
+  if(days > 365) return '长期';
+  var totalMin = Math.floor(days * 1440);
+  var d = Math.floor(totalMin / 1440);
+  var h = Math.floor((totalMin % 1440) / 60);
+  var m = totalMin % 60;
+  if(d >= 1) return h ? (d + ' 天 ' + h + ' 小时') : (d + ' 天');
+  if(h >= 1) return m ? (h + ' 小时 ' + m + ' 分') : (h + ' 小时');
+  if(m >= 1) return m + ' 分钟';
+  return '即将到期';
+}
+
+// 毫秒 -> 单一「N 天」文案。行内只放一个数，详情放展开区。
+function shortDays(ms){
+  if(typeof ms !== 'number' || !isFinite(ms)) return '';
+  var d = Math.floor(ms / 864e5);
+  if(d >= 1) return d + ' 天';
+  return fmtLeft(ms / 864e5);
+}
+
+// 天数(小数) -> 单一「N 天」文案，演示页用 days 而不是时间戳。
+function shortDaysFromDays(days){
+  if(typeof days !== 'number' || !isFinite(days)) return '';
+  var d = Math.floor(days);
+  if(d >= 1) return d + ' 天';
+  return fmtLeft(days);
+}
+function balExpText(r){
+  var d = (typeof r.days === 'number' && isFinite(r.days)) ? r.days : null;
+  var ld = (typeof r.lastDays === 'number' && isFinite(r.lastDays)) ? r.lastDays : null;
+  if(d !== null && d <= 0) return ['已过期', ' bad'];
+  if(d !== null && d > 365) return ['长期', ''];
+  var txt = shortDaysFromDays(d);
+  var tier = (d !== null && d <= 3) ? ' bad' : ((d !== null && d <= 15) ? ' warn' : '');
+  // 主行只给「最早一批到期」的天数；完整信息在展开区
+  if(d !== null && ld !== null && ld > d + 0.05 && ld <= 365){
+    return [txt, tier];
+  }
+  if(txt) return [txt, tier];
   if(r.expireAt) return [String(r.expireAt).slice(5,10) + ' 到期', ''];
   return ['—', ''];
 }
@@ -1227,20 +1276,20 @@ function renderExpiry(d){
   h += '<div class="exp-lines">';
   packs.slice(0, 14).forEach(function(x){
     var tier = "t-gray", whenTxt = "";
-    if(x.days < 0){
+    if(x.days <= 0){
       tier = "t-red";
-      whenTxt = "已过期 " + Math.abs(x.days) + " 天";
-    } else if(x.days === 0){
+      whenTxt = "已过期";
+    } else if(x.days < 1){
       tier = "t-red";
-      whenTxt = "今天到期";
+      whenTxt = shortDaysFromDays(x.days) + "后到期";
     } else if(x.days <= EXPIRY_URGENT_DAYS){
       tier = "t-red";
-      whenTxt = x.days + " 天后到期";
+      whenTxt = shortDaysFromDays(x.days) + "后到期";
     } else if(x.days <= EXPIRY_SOON_DAYS){
       tier = "t-orange";
-      whenTxt = x.days + " 天后到期";
+      whenTxt = shortDaysFromDays(x.days) + "后到期";
     } else {
-      whenTxt = x.days + " 天后到期";
+      whenTxt = shortDaysFromDays(x.days) + "后到期";
     }
     var ds = fmtMdLocal(x.exp);
     h += '<div class="exp-pk ' + tier + '">';
@@ -1298,13 +1347,20 @@ function renderBal(d){
     var isRemain = (typeof r.remain === 'number' && r.remain !== null);
     var val = isRemain ? r.remain : (typeof r.total === 'number' ? r.total : null);
     var ex = balExpText(r);
+    var detSum = '';
+    if(balDate(r)){
+      var sumTxt = '最早 ' + balDate(r);
+      if(balLastDate(r) && balLastDate(r) !== balDate(r)) sumTxt += ' · 最晚 ' + balLastDate(r);
+      detSum = '<div class="bal-sum">' + esc(sumTxt) + '</div>';
+    }
     var packHtml = '';
     (r.packs || []).forEach(function(p){
       if(!p || typeof p !== 'object') return;
-      var pd = (p.days === null || p.days === undefined) ? '' : (p.days < 0 ? '已过期' : (p.days > 365 ? '长期' : p.days + ' 天'));
+      var pd = (typeof p.days === 'number' && isFinite(p.days)) ? fmtLeft(p.days) : '';
       packHtml += '<div class="bal-pack"><span>' + esc(p.name || '积分包') + '</span><b>' + esc(balNum(p.left)) + '</b><span>' + pd + '</span></div>';
     });
-    var det = packHtml ? '<div class="bal-det" hidden>' + packHtml + '</div>' : '';
+    var detBody = detSum + packHtml;
+    var det = detBody ? '<div class="bal-det" hidden>' + detBody + '</div>' : '';
     html += '<div class="bal-item">'
       + '<div class="bal-row" onclick="balToggle(this)">'
       + '<span class="bal-pf">' + BAL_NAME[x.pf] + '</span>'
