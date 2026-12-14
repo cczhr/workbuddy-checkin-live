@@ -4943,7 +4943,7 @@ async function notifyRun(env, result) {
 }
 __name(notifyRun, "notifyRun");
 __name2(notifyRun, "notifyRun");
-var BUILD = "3.0.9";
+var BUILD = "3.0.10";
 var PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -6339,22 +6339,21 @@ function compactSpan(earlyMs, lateMs){
 
 function liveExpText(r){
   var t = expMs(r && r.expireAt);
-  if(!t) return null;
-  var ms = t - Date.now();
+  var lt = expMs(r && r.lastExpireAt);
+  // 主行给的是「全部积分彻底归零的时间」= 一年内最晚一批还有余额的包到期时刻。
+  // v3.0.9 之前这里错用了最早一批（expireAt），于是一个 30 天后才用完的账号
+  // 会被写成「剩 17 天」，看上去像积分马上要全没。lastExpireAt 才是真实可用时间。
+  var main = lt || t;
+  if(!main) return null;
+  var ms = main - Date.now();
   var days = ms / 864e5;
   if(days <= 0) return ['已过期', ' bad'];
   if(days > 365) return ['长期', ''];
   var tier = '';
   if(days <= 3) tier = ' bad';
   else if(days <= 15) tier = ' warn';
-  var txt = shortDays(ms);
-  var lt = expMs(r && r.lastExpireAt);
-  if(lt){
-    var lms = lt - Date.now(), ldays = lms / 864e5;
-    // 一年内还有更晚的一批：写成区间，两头都不骗人
-    if(ldays > days + 0.05 && ldays <= 365) return [shortDays(ms), tier];
-  }
-  return [txt, tier];
+  // 行内只放一个数；「最早 X · 最晚 Y」和每包明细都在展开区（balExpText 的调用方渲染）
+  return [shortDays(ms), tier];
 }
 
 function fmtLeft(days){
@@ -6390,8 +6389,8 @@ function balDate(r){
   return String(r.expireAt).slice(0, 16);
 }
 
-// \u4E3B\u663E\u793A\u7684\u300C\u5269\u4F59 N \u5929\u300D= \u6700\u65E9\u4E00\u6279\u8FD8\u6709\u4F59\u989D\u7684\u5305\u5230\u671F\uFF08\u5C31\u662F\u771F\u6B63\u5F00\u59CB\u6389\u79EF\u5206\u7684\u90A3\u5929\uFF09\uFF1B
-// \u4E00\u5E74\u5185\u6700\u665A\u4E00\u6279\u5355\u72EC\u5B58\u5728 lastExpireAt\uFF0C\u60AC\u6D6E\u91CC\u7ED9\u51FA\uFF0C\u5426\u5219\u7528\u6237\u4F1A\u4EE5\u4E3A\u4E00\u4E2A\u6708\u540E\u5230\u671F\u7684\u4F59\u989D\u4E0B\u5468\u5C31\u6CA1\u4E86\u3002
+// 主显示的「剩余 N 天」= 一年内最晚一批还有余额的包到期（= 全部积分彻底归零的时间）；
+// 最早一批单独存在 expireAt，展开区与悬浮里给出「最早 / 最晚」，否则用户会以为一个月后到期的余额下周就没了。
 function balLastDate(r){
   var v = r && r.lastExpireAt;
   if(!v) return '';
@@ -6401,8 +6400,8 @@ function balLastDate(r){
   return String(v).slice(0, 16);
 }
 
-// \u4E00\u4E2A\u8D26\u53F7\u7684\u79EF\u5206\u5F80\u5F80\u5206\u51E0\u6279\u5230\u671F\uFF0C\u5355\u5199\u300C\u5269 7 \u5929\u300D\u4F1A\u8BA9\u4EBA\u4EE5\u4E3A\u5168\u90E8\u4F59\u989D 7 \u5929\u540E\u6CA1\uFF0C
-// \u5355\u5199\u300C\u5269 31 \u5929\u300D\u53C8\u4F1A\u8BA9\u4EBA\u4EE5\u4E3A\u4E0B\u5468\u4E0D\u4F1A\u6389\u79EF\u5206\u3002\u6709\u4E24\u6279\u4EE5\u4E0A\u5C31\u5199\u6210\u533A\u95F4\uFF0C\u4E24\u5934\u90FD\u4E0D\u9A97\u4EBA\u3002
+// 一个账号的积分往往分几批到期：主行只写一个「彻底归零」的天数（一眼能看懂），
+// 「最早一批什么时候开始掉分」放展开区，两头都不骗人。
 // \u65F6\u95F4\u5FC5\u987B\u662F\u771F\u5B9E\u5269\u4F59\uFF08\u5929+\u5C0F\u65F6\uFF09\uFF0C\u4E0D\u80FD\u518D\u53D6\u6574\u6210\u6574\u5929\uFF1A
 // \u539F\u6765 Math.ceil \u628A 14.37 \u5929\u8BF4\u6210\u300C\u5269 15 \u5929\u300D\uFF0C\u7528\u6237\u6309 15 \u5929\u6392\u8BA1\u5212\uFF0C\u7B2C 15 \u5929\u4E00\u65E9\u79EF\u5206\u5C31\u6CA1\u4E86\u3002
 function balExpText(r){
@@ -6411,15 +6410,15 @@ function balExpText(r){
   if(live) return live;
   var d = (typeof r.days === 'number' && isFinite(r.days)) ? r.days : null;
   var ld = (typeof r.lastDays === 'number' && isFinite(r.lastDays)) ? r.lastDays : null;
-  if(d !== null && d <= 0) return ['\u5DF2\u8FC7\u671F', ' bad'];
-  if(d !== null && d > 365) return ['\u957F\u671F', ''];
-  var txt = fmtLeft(d !== null ? d : null);
+  // 兜底也走「彻底归零」口径：有 lastDays 就用 lastDays 当主文案，
+  // 否则老数据会把「最早一批」当成全部积分到期，和线上实时值对不上。
+  var main = (ld !== null) ? ld : d;
+  if(main !== null && main <= 0) return ['\u5DF2\u8FC7\u671F', ' bad'];
+  if(main !== null && main > 365) return ['\u957F\u671F', ''];
   var tier = '';
-  if(d !== null && d <= 3) tier = ' bad';
-  else if(d !== null && d <= 15) tier = ' warn';
-  if(d !== null && ld !== null && ld > d + 0.05 && ld <= 365){
-    return [txt + '\u2192' + fmtLeft(ld), tier];
-  }
+  if(main !== null && main <= 3) tier = ' bad';
+  else if(main !== null && main <= 15) tier = ' warn';
+  var txt = main !== null ? fmtLeft(main) : '';
   if(txt) return [txt, tier];
   if(r.expireAt) return [String(r.expireAt).slice(5,10) + ' \u5230\u671F', ''];
   return ['\u2014', ''];
