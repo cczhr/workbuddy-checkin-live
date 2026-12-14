@@ -421,7 +421,7 @@
       <div class="brand">
         <span class="mark"><svg viewBox="0 0 24 24"><path d="M4.5 12.6l4.6 4.6L19.5 6.8"/></svg></span>
         <div>
-          <div class="eyebrow">Daily Check-in <span class="ver">3.0.9</span></div>
+          <div class="eyebrow">Daily Check-in <span class="ver">3.0.10</span></div>
           <h1>签到控制台</h1>
         </div>
       </div>
@@ -541,7 +541,7 @@
 <script>
 var $ = function(s){ return document.querySelector(s); };
 var PWD_KEY = 'signin-admin-pwd';
-var state = { tok:'', tab:'trae', data:{ trae:null, wb:null } };
+var state = { tok:'', tab:'trae', data:{ trae:null, wb:null }, balLast:null };
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
@@ -1173,14 +1173,13 @@ function shortDaysFromDays(days){
 function balExpText(r){
   var d = (typeof r.days === 'number' && isFinite(r.days)) ? r.days : null;
   var ld = (typeof r.lastDays === 'number' && isFinite(r.lastDays)) ? r.lastDays : null;
-  if(d !== null && d <= 0) return ['已过期', ' bad'];
-  if(d !== null && d > 365) return ['长期', ''];
-  var txt = shortDaysFromDays(d);
-  var tier = (d !== null && d <= 3) ? ' bad' : ((d !== null && d <= 15) ? ' warn' : '');
-  // 主行只给「最早一批到期」的天数；完整信息在展开区
-  if(d !== null && ld !== null && ld > d + 0.05 && ld <= 365){
-    return [txt, tier];
-  }
+  // 主行 = 全部积分彻底归零的时间（最晚一批），不是最早那批。
+  // 写成「最早一批」会让一个 30 天后才用完的账号显示成「剩 17 天」，用户以为积分要全没。
+  var main = (ld !== null) ? ld : d;
+  if(main !== null && main <= 0) return ['已过期', ' bad'];
+  if(main !== null && main > 365) return ['长期', ''];
+  var txt = shortDaysFromDays(main);
+  var tier = (main !== null && main <= 3) ? ' bad' : ((main !== null && main <= 15) ? ' warn' : '');
   if(txt) return [txt, tier];
   if(r.expireAt) return [String(r.expireAt).slice(5,10) + ' 到期', ''];
   return ['—', ''];
@@ -1234,7 +1233,10 @@ function renderExpiry(d){
       list.forEach(function(pk){
         if(!pk) return;
         var left = Number(pk.left);
-        var days = (typeof pk.days === 'number' ? pk.days : null);
+        // 有绝对到期时刻就现算：静态 days 会随页面停留而过期
+        var days = (typeof pk.exp === 'number' && isFinite(pk.exp))
+          ? (pk.exp - Date.now()) / 864e5
+          : (typeof pk.days === 'number' ? pk.days : null);
         if(!(left > 0)) return;
         if(days === null || days > EXPIRY_DAYS_UI) return;
         packs.push({
@@ -1312,6 +1314,8 @@ function renderBal(d){
   var top = $('#balTop'), list = $('#balList');
   if(!top || !list) return;
   var pf = (d && d.platforms) || {};
+  // 存一份最新快照：定时器按绝对时间戳重算文案，不重新请求
+  state.balLast = d || null;
   state.balTotal = {
     trae: (pf.trae && typeof pf.trae.total === 'number') ? pf.trae.total : null,
     wb: (pf.wb && typeof pf.wb.total === 'number') ? pf.wb.total : null
@@ -1356,7 +1360,8 @@ function renderBal(d){
     var packHtml = '';
     (r.packs || []).forEach(function(p){
       if(!p || typeof p !== 'object') return;
-      var pd = (typeof p.days === 'number' && isFinite(p.days)) ? fmtLeft(p.days) : '';
+      var pd = (typeof p.exp === 'number' && isFinite(p.exp)) ? fmtLeft((p.exp - Date.now()) / 864e5)
+        : ((typeof p.days === 'number' && isFinite(p.days)) ? fmtLeft(p.days) : '');
       packHtml += '<div class="bal-pack"><span>' + esc(p.name || '积分包') + '</span><b>' + esc(balNum(p.left)) + '</b><span>' + pd + '</span></div>';
     });
     var detBody = detSum + packHtml;
@@ -1367,11 +1372,19 @@ function renderBal(d){
       + '<span class="bal-nm" title="' + esc(r.label || '') + '">' + esc(r.label || '') + '</span>'
       + '<span class="bal-rt">' + (val === null ? '—' : esc(balNum(val)))
       + (val === null ? '' : '<small>剩余</small>') + '</span>'
-      + '<span class="bal-ex' + ex[1] + '" title="' + esc((r.note ? r.note + ' · ' : '') + (balDate(r) ? balDate(r) + ' 到期' : '无到期信息')) + '">' + ex[0] + '</span>'
+      + '<span class="bal-ex' + ex[1] + '" title="' + esc((r.note ? r.note + ' · ' : '') + (balLastDate(r) ? '全部积分 ' + balLastDate(r) + ' 到期' : (balDate(r) ? balDate(r) + ' 到期' : '无到期信息')) + (balDate(r) && balLastDate(r) && balDate(r) !== balLastDate(r) ? '；最早一批 ' + balDate(r) : '')) + '">' + ex[0] + '</span>'
       + '</div>' + det + '</div>';
   });
   list.innerHTML = html;
 }
+
+/* 演示页同样要自己往下走：页面挂着不动时，「剩余 N 天」不能停在打开那一刻。
+ * 只按绝对到期时间戳重算文案，不发请求、不改余额数字。 */
+setInterval(function(){
+  if(!state.balLast) return;
+  renderBal(state.balLast);
+  renderExpiry(state.balLast);
+}, 15000);
 
 function loadBal(force){
   if(!state.tok) return;
@@ -2311,12 +2324,23 @@ if(saved) login(saved);
             exp: (typeof p.days === 'number') ? now + p.days * 86400e3 : null
           };
         });
+        // 主行口径与线上一致：lastDays = 全部积分彻底归零的时间（最晚一批），
+        // days = 最早一批开始掉分的时间，只在展开区出现。
+        var lastDays = (typeof a.lastDays === 'number') ? a.lastDays : null;
+        if(lastDays === null){
+          (a.packs || []).forEach(function(p){
+            if(typeof p.days === 'number' && (lastDays === null || p.days > lastDays)) lastDays = p.days;
+          });
+        }
+        if(lastDays === null && typeof a.days === 'number') lastDays = a.days;
         rows.push({
           id: String(a.id || ''),
           label: a.label,
           remain: remain,
           days: (typeof a.days === 'number' ? a.days : null),
           expireAt: (typeof a.days === 'number') ? now + a.days * 86400e3 : null,
+          lastDays: lastDays,
+          lastExpireAt: (lastDays === null ? null : now + lastDays * 86400e3),
           note: (k === 'trae' ? 'Trae 积分' : 'WorkBuddy 积分'),
           packs: packs
         });
