@@ -1712,12 +1712,15 @@ function exRun(btn){
   Promise.all(tasks).then(function(groups){
     var errs = [];
     var byId = {};
+    var warns = {};
     groups.forEach(function(g){
       if(g.error) errs.push(g.pf + '：' + g.error);
-      // WorkBuddy 侧是插件 transfer 记录，本身不带 id，靠后端 meta[] 按下标对回去
+      // 两个平台的 transfer 记录本身不带 id，靠后端 meta[] 按下标对回去
       g.accounts.forEach(function(a, i){
-        var mid = (g.meta[i] && g.meta[i].id) || a.id;
+        var mm = g.meta[i] || {};
+        var mid = mm.id || a.id;
         if(mid) byId[g.pf + '|' + String(mid)] = a;
+        if(mm.error) warns[g.pf + '|' + String(mid)] = String(mm.error);
       });
     });
 
@@ -1731,13 +1734,14 @@ function exRun(btn){
       exMsg(errs.length ? ('导出失败：' + errs.join('；')) : '没有取到任何账号', true);
       return;
     }
+    picked.forEach(function(r){ var w = warns[r.pf + '|' + r.id]; if(w) errs.push(w); });
 
     var stamp = new Date(Date.now() + 8*36e5).toISOString().replace(/[-:]/g,'').slice(0,13);
     var wbSel = sel.filter(function(x){ return x.pf === 'wb'; });
     var traeSel = sel.filter(function(x){ return x.pf === 'trae'; });
-    // WorkBuddy 侧：后端已经按 dsh-connect-workbuddy 插件的 transfer 契约
-    // 输出裸记录数组（access_token / refresh_token / uid / nickname / domain /
-    // expiresAt(ms) / refreshExpiresAt / auth_raw），文件本身就是插件能直接吃的格式。
+    // 两个平台后端都已经按各自插件的 transfer 契约输出裸记录数组
+    // （access_token / refresh_token / uid / nickname / domain / expiresAt(ms) /
+    // refreshExpiresAt / auth_raw），文件本身就是插件能直接吃的格式。
     var wbRecords = wbSel.map(function(x){ return x.acc; });
     var traeRecords = traeSel.map(function(x){ return x.acc; });
 
@@ -1746,9 +1750,8 @@ function exRun(btn){
       return JSON.stringify(records, null, 2);
     }
     function traeFileText(records){
-      return JSON.stringify({ platform:'trae', count:records.length,
-        exportedAtText:new Date(Date.now()+8*36e5).toISOString().replace('T',' ').slice(0,19),
-        accounts:records }, null, 2);
+      // Trae 插件 parseTransferFile 接受裸数组；单条也用数组，保证一份格式
+      return JSON.stringify(records, null, 2);
     }
 
     if(mode === 'single'){
@@ -1765,13 +1768,14 @@ function exRun(btn){
         });
       }
       traeRecords.forEach(function(r){
-        files.push({ name: 'trae-account-' + safeName(r.label || r.id) + '-' + stamp + '.json',
+        files.push({ name: 'trae-account-' + safeName(r.nickname || r.uid || 'account') + '-' + stamp + '.json',
                      text: traeFileText([r]) });
       });
       if(files.length){
         if(files.length === 1){
           exDownload(files[0].name, files[0].text);
-          exMsg('已导出 1 个文件' + (errs.length ? '；部分失败：' + errs.join('；') : ''));
+          var oneTrae = traeRecords.length === 1 && !wbRecords.length;
+          exMsg((oneTrae ? '已导出 1 个账号（Trae 插件格式）' : '已导出 1 个文件') + (errs.length ? '；部分失败：' + errs.join('；') : ''));
         } else {
           // 多个文件浏览器只放行一个，打成 zip，解压后仍是每个账号一个 json
           exDownloadBlob('accounts-single-' + stamp + '.zip', exZip(files));
@@ -1785,7 +1789,7 @@ function exRun(btn){
         exMsg('已导出 ' + wbRecords.length + ' 个账号（WorkBuddy 插件格式，可直接导入）' + (errs.length ? '；部分失败：' + errs.join('；') : ''));
       } else if(traeRecords.length && !wbRecords.length){
         exDownload('trae-accounts-' + stamp + '.json', traeFileText(traeRecords));
-        exMsg('已导出 ' + traeRecords.length + ' 个账号' + (errs.length ? '；部分失败：' + errs.join('；') : ''));
+        exMsg('已导出 ' + traeRecords.length + ' 个账号（Trae 插件格式，可直接导入）' + (errs.length ? '；部分失败：' + errs.join('；') : ''));
       } else if(wbRecords.length && traeRecords.length){
         // 两个平台格式不同，合并会互相污染，改成一个 zip 里两份文件
         exDownloadBlob('accounts-' + stamp + '.zip', exZip([
