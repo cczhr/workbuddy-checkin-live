@@ -1197,8 +1197,9 @@ var Trae = (() => {
     }
     let confirmed = false;
     let credits = null;
+    let st = null;
     try {
-      const st = await statusOf(token, acct);
+      st = await statusOf(token, acct);
       if (st.ok) {
         confirmed = st.checked === true;
         credits = st.credits;
@@ -1215,8 +1216,8 @@ var Trae = (() => {
       return { ...base, state: "pending", msg: acct.lastMsg, credits: acct.credits ?? null, saved: okP };
     }
     const bal = await creditsOf(token, acct).catch(() => null);
-    // 2026-12-17 修复：res.points 为空时用 status 的 credits/extra_credits 兜底，
-    // 并对比上次已知积分算当日增量，保证 lastCredit / totalCredit 一定能记账。
+    // 2026-12-17 修复：res.points 为空时用 status 的 credits 兜底。
+    // extra_credits 是展示用的额外额度，不能和 credits 相加（按上游余额逐日对账确认）。
     const gain = resolveTraeGain(res, st, acct);
     acct.lastState = "checked";
     acct.lastMsg = gain != null ? `+${gain} \u79EF\u5206` : "\u7B7E\u5230\u6210\u529F";
