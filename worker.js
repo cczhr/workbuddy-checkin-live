@@ -5078,7 +5078,7 @@ async function notifyRun(env, result) {
 }
 __name(notifyRun, "notifyRun");
 __name2(notifyRun, "notifyRun");
-var BUILD = "3.0.11";
+var BUILD = "3.0.12";
 var PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
