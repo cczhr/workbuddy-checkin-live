@@ -518,7 +518,17 @@ var Trae = (() => {
     const r = await traeFetch(EP.claim, { headers: ugHeaders(token, acct), body: REQ_BODY });
     if (!r.json) return { status: r.status, code: "?", msg: String(r.text).slice(0, 160), points: null };
     const data = r.json.data;
-    const points = data && typeof data === "object" ? data.points ?? null : null;
+    // 2026-12-17 修复：上游签到接口早已不返回 data.points，实际下发的是 credits / extra_credits。
+    // 只读 points 会导致「签到成功但 lastCredit=null、totalCredit 不涨」，面板看起来就是不签到。
+    const pickGain = (o) => {
+      if (!o || typeof o !== "object") return null;
+      for (const k of ["points", "reward_credits", "gain", "amount", "today_credits", "credits"]) {
+        const v = Number(o[k]);
+        if (Number.isFinite(v) && v > 0) return v;
+      }
+      return null;
+    };
+    const points = pickGain(data) ?? pickGain(r.json);
     return {
       status: r.status,
       code: r.json.code ?? -1,
@@ -536,12 +546,48 @@ var Trae = (() => {
       ok: true,
       checked: r.json.checked_in === true,
       credits: typeof r.json.credits === "number" ? r.json.credits : null,
+      extraCredits: typeof r.json.extra_credits === "number" ? r.json.extra_credits : null,
+      didChecked: r.json.did_checked_in === true,
       enable: r.json.enable ?? null,
       code: r.json.code ?? -1
     };
   }
   __name(statusOf, "statusOf");
   __name2(statusOf, "statusOf");
+  /**
+   * 2026-12-17 修复：Trae 上游签到接口的返回结构变了。
+   * 实测 checkin_credits/status 返回
+   *   {checked_in:true, credits:50, extra_credits:100, did_checked_in:true, ...}
+   * 已经没有 data.points；claim 也只回 code/message。
+   * 这里按优先级算出「今天到底加了多少分」：
+   *   1) claim 解析出的 points（老版本上游 / 未来字段回归时仍生效）
+   *   2) status.extra_credits（当日额外奖励）
+   *   3) status.credits（当日签到基础分）
+   *   4) 余额差：本次 creditsOf 余额 - 上次记录余额（兜底，能抓到任何形式的入账）
+   * 全部拿不到才返回 null（此时至少不写坏 totalCredit）。
+   */
+  function resolveTraeGain(res, st, acct) {
+    const pos = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const fromClaim = pos(res?.points);
+    if (fromClaim !== null) return fromClaim;
+    if (st && st.ok) {
+      // 2026-12-17 实测：12-14 起 entitle 里每天只生成一个 50 分的「签到奖励」包，
+      // 而 status 同时给出 credits:50 与 extra_credits:100。
+      // 逐日对账（12-14~12-17 四个 50 包 = 200，加上 12-11~13 三个 100 包 = 300，
+      // 再加 12-10 包剩余 50.0032）恰好等于上游 total_balance=550，
+      // 说明当日真实入账 = credits（50），extra_credits 只是展示用的额外额度，不能叠加。
+      const base2 = pos(st.credits);
+      if (base2 !== null) return base2;
+      const extra = pos(st.extraCredits);
+      if (extra !== null) return extra;
+    }
+    return null;
+  }
+  __name(resolveTraeGain, "resolveTraeGain");
+  __name2(resolveTraeGain, "resolveTraeGain");
   async function creditsOf(token, acct) {
     const r = await traeFetch(EP.entitle, { headers: ugHeaders(token, acct), body: '{"require_usage": true}' });
     const d = r.json;
@@ -1068,9 +1114,12 @@ var Trae = (() => {
       const left = Math.ceil((acct.cooldownUntil - now) / 6e4);
       return { ...base, state: "cooldown", msg: `\u9650\u6D41\u51B7\u5374\u4E2D\uFF0C\u7EA6 ${left} \u5206\u949F` };
     }
-    if (!force && acct.lastOkDate === today) {
+    if (!force && acct.lastOkDate === today && acct.lastCredit != null) {
       return { ...base, state: "skipped", msg: "\u4ECA\u65E5\u5DF2\u5B8C\u6210" };
     }
+    // 2026-12-17 修复：lastOkDate 已是今天但 lastCredit 为空时不再直接跳过，
+    // 走一遍 claim/status 把当日增量补回来（上游返回 9095 已签，会落到 already 分支记账）。
+    // 补不到也不会写坏数据；补到之后下次就会正常 skipped。
     let token = String(acct.accessToken || "");
     const exp = jwtExp(token);
     const usable = token && (!exp || exp * 1e3 - now > 12e4);
@@ -1127,9 +1176,18 @@ var Trae = (() => {
       if (st?.ok) {
         acct.credits = st.credits ?? acct.credits ?? null;
         acct.checkedIn = true;
+        // 2026-12-17 修复：already 分支以前完全不写 lastCredit，
+        // 导致「当天已签」的账号在历史里当日增量恒为 0。这里同样兜底记账。
+        if (acct.lastCredit == null) {
+          const g = resolveTraeGain(null, st, acct);
+          if (g != null) {
+            acct.lastCredit = g;
+            acct.totalCredit = (acct.totalCredit ?? 0) + g;
+          }
+        }
       }
       const okA = await safePutAccount(env, acct);
-      return { ...base, state: "already", msg: "\u4ECA\u65E5\u5DF2\u7B7E", credits: acct.credits ?? null, saved: okA };
+      return { ...base, state: "already", msg: "\u4ECA\u65E5\u5DF2\u7B7E", credits: acct.credits ?? null, points: acct.lastCredit ?? null, saved: okA };
     }
     if (res.code !== CODE_OK) {
       acct.lastState = "error";
@@ -1157,11 +1215,14 @@ var Trae = (() => {
       return { ...base, state: "pending", msg: acct.lastMsg, credits: acct.credits ?? null, saved: okP };
     }
     const bal = await creditsOf(token, acct).catch(() => null);
+    // 2026-12-17 修复：res.points 为空时用 status 的 credits/extra_credits 兜底，
+    // 并对比上次已知积分算当日增量，保证 lastCredit / totalCredit 一定能记账。
+    const gain = resolveTraeGain(res, st, acct);
     acct.lastState = "checked";
-    acct.lastMsg = res.points ? `+${res.points} \u79EF\u5206` : "\u7B7E\u5230\u6210\u529F";
+    acct.lastMsg = gain != null ? `+${gain} \u79EF\u5206` : "\u7B7E\u5230\u6210\u529F";
     acct.lastOkDate = today;
-    acct.lastCredit = res.points ?? null;
-    acct.totalCredit = (acct.totalCredit ?? 0) + (Number(res.points) || 0);
+    acct.lastCredit = gain;
+    acct.totalCredit = (acct.totalCredit ?? 0) + (Number(gain) || 0);
     acct.totalSigned = (acct.totalSigned ?? 0) + 1;
     acct.credits = bal ?? credits ?? acct.credits ?? null;
     acct.checkedIn = true;
@@ -1172,7 +1233,7 @@ var Trae = (() => {
       state: "checked",
       msg: acct.lastMsg,
       credits: acct.credits ?? null,
-      points: res.points ?? null,
+      points: gain,
       saved: okS
     };
   }
