@@ -3253,7 +3253,7 @@ var WorkBuddy = (() => {
     // \u5426\u5219\u65E9\u5E74\uFF08UI \u8FD8\u6CA1\u300C\u672C\u6B21\u300D\u5217\u65F6\uFF09\u7B7E\u7684\u5F55\u6C38\u8FDC\u8865\u4E0D\u4E0A\u5F53\u65E5\u589E\u91CF\u3002
     // \u56FD\u9645\u7248\u4E0D\u53D1\u79EF\u5206\u3001\u4E5F\u4ECE\u4E0D\u5199 lastCredit\uFF0C\u5FC5\u987B\u6392\u9664\uFF0C\u5426\u5219\u6BCF\u5929\u90FD\u4F1A\u88AB\u5F53\u6210\u300C\u672A\u8BB0\u5F55\u300D\u53CD\u590D\u8BF7\u6C42\u4E0A\u6E38\u3002
     if (!force && acct.lastOkDate === today && acct.lastState !== "error"
-      && (region === "intl" || acct.lastCredit != null)) {
+      && acct.lastCredit != null) {
       return { id: acct.id, label: acct.label, region, state: "skipped", msg: "\u4ECA\u65E5\u5DF2\u5B8C\u6210" };
     }
     let tokens;
@@ -3282,39 +3282,29 @@ var WorkBuddy = (() => {
     const isIntl = region === "intl";
     let result;
     try {
-      result = isIntl ? await growthActivate(tokens.accessToken, region) : await doCheckin(tokens.accessToken, region);
+      // 2026-12-18 修复：国际版同样有每日签到（/v2/billing/meter/daily-checkin，每天 25 积分），
+      // 之前只走 growthActivate 发一句话保号、从不领签到积分，页面还误显示「已保号」。
+      result = await doCheckin(tokens.accessToken, region);
     } catch (e) {
       acct.lastState = "error";
-      acct.lastMsg = `${isIntl ? "\u4FDD\u53F7" : "\u7B7E\u5230"}\u8BF7\u6C42\u5F02\u5E38: ${e.message}`;
+      acct.lastMsg = `\u7B7E\u5230\u8BF7\u6C42\u5F02\u5E38: ${e.message}`;
       acct.lastRun = now;
       await safePutAccount(env, acct);
       return { id: acct.id, label: acct.label, region, state: "error", msg: acct.lastMsg };
+    }
+    // 国际版额外发一句话点亮成长热力墙（保号）；失败不影响签到结果
+    if (isIntl) {
+      try {
+        const g = await growthActivate(tokens.accessToken, region);
+        if (g && g.state !== "error") acct.growthScore = g.score ?? acct.growthScore ?? null;
+      } catch {
+      }
     }
     let streak = null;
     let total = null;
     // \u4E0A\u6E38\u5F53\u65E5\u5B9E\u53D1\u79EF\u5206\uFF1A\u300C\u4ECA\u65E5\u5DF2\u7B7E\u300D\u65F6\u672C\u6B21\u8BF7\u6C42\u62FF\u4E0D\u5230 credit\uFF0C\u53EA\u80FD\u4ECE\u6D3B\u52A8\u72B6\u6001\u91CC\u53D6
     let todayCredit = null;
-    if (isIntl) {
-      // \u56FD\u9645\u7248\u6CA1\u6709\u7B7E\u5230\u6D3B\u52A8\uFF0C\u9760\u6BCF\u65E5\u6D3B\u8DC3\u4FDD\u53F7\uFF1B\u79EF\u5206\u4F59\u989D\u53D6\u8D44\u6E90\u6C47\u603B\uFF0C\u8FDE\u7B7E\u53D6 growth streak
-      try {
-        const rs = await resourceSummary(tokens.accessToken, region);
-        if (rs) {
-          total = rs.total;
-          acct.plan = rs.plan;
-          acct.paid = rs.paid;
-        }
-      } catch {
-      }
-      try {
-        const gs = await fetchGrowthStreak(tokens.accessToken, uidFromToken(tokens.accessToken), region);
-        if (gs) {
-          streak = gs.days;
-          acct.nextTier = gs.nextTier || null;
-          acct.nextTierRemaining = gs.nextTierRemaining || null;
-        }
-      } catch {
-      }
-    } else {
+    {
       try {
         // total_credits 是「累计签到获得量」（= streak_days × daily_credit），不是余额；
         // 余额必须取资源汇总的 TotalCredits，否则界面会把累计值当成剩余积分显示。
@@ -3345,31 +3335,29 @@ var WorkBuddy = (() => {
     acct.total = total;
     if (result.state === "error") {
       acct.lastState = "error";
-      acct.lastMsg = `${isIntl ? "\u4FDD\u53F7" : "\u7B7E\u5230"}\u5931\u8D25 code=${result.code} ${result.msg ?? ""}`;
+      acct.lastMsg = `\u7B7E\u5230\u5931\u8D25 code=${result.code} ${result.msg ?? ""}`;
     } else {
       acct.lastState = result.state;
-      acct.lastMsg = isIntl
-        ? `\u4ECA\u65E5\u5DF2\u4FDD\u53F7${result.score != null ? ` (score=${result.score})` : ""}${result.reply ? `\uFF1A${result.reply}` : ""}`
-        : result.state === "checked"
-          ? `+${result.credit} \u79EF\u5206`
-          : "\u4ECA\u65E5\u5DF2\u7B7E";
+      acct.lastMsg = result.state === "checked"
+        ? `+${result.credit} \u79EF\u5206`
+        : "\u4ECA\u65E5\u5DF2\u7B7E";
       acct.lastOkDate = today;
-      if (!isIntl && result.state === "checked") {
+      if (result.state === "checked") {
         acct.lastCredit = result.credit;
         acct.totalSigned = (acct.totalSigned ?? 0) + 1;
       }
       // \u300C\u4ECA\u65E5\u5DF2\u7B7E\u300D\u65F6\u672C\u6B21\u8BF7\u6C42\u62FF\u4E0D\u5230 credit\uFF08code=10001\uFF09\uFF0C
       // \u4F46\u6D3B\u52A8\u72B6\u6001\u91CC\u6709 today_credit\uFF0C\u4E0D\u56DE\u586B\u7684\u8BDD\u754C\u9762\u6C38\u8FDC\u663E\u793A\u4E0D\u51FA\u5F53\u65E5\u52A0\u4E86\u591A\u5C11\u5206\u3002
-      if (!isIntl && result.state === "already" && todayCredit !== null) {
+      if (result.state === "already" && todayCredit !== null) {
         acct.lastCredit = todayCredit;
         acct.lastMsg = `\u4ECA\u65E5\u5DF2\u7B7E \u00B7 +${todayCredit} \u79EF\u5206`;
-      } else if (!isIntl && result.state === "already") {
+      } else if (result.state === "already") {
         // \u4E0A\u6E38\u72B6\u6001\u67E5\u8BE2\u5931\u8D25\uFF08today_credit \u4E0D\u53EF\u77E5\uFF09\u3002\u6B64\u65F6 lastOkDate \u5DF2\u88AB\u63A8\u5230\u4ECA\u5929\uFF0C
         // \u82E5\u4E0D\u6E05\u6389\uFF0C\u754C\u9762\u4F1A\u628A\u6628\u5929\u7684 +100 \u5F53\u6210\u4ECA\u5929\u7684\u589E\u91CF\uFF08\u5047\u6570\u636E\uFF09\u3002
         // \u5168\u56FD\u5185\u7248\u90FD\u6309\u8FD9\u6761\u8D70\uFF1A\u5B81\u53EF\u663E\u793A\u300C\u2014\u300D\uFF0C\u4E5F\u4E0D\u7B97\u9519\u65E5\u671F\u3002
         acct.lastCredit = null;
       }
-      if (isIntl && result.state === "checked") acct.totalSigned = (acct.totalSigned ?? 0) + 1;
+      if (isIntl && result.state === "checked") acct.growthKept = true;
     }
     const wbSaved = await safePutAccount(env, acct);
     return {
@@ -4193,18 +4181,19 @@ async function runAll(env, origin, force) {
     at: new Date(Date.now() + 8 * 36e5).toISOString().replace("Z", " +08:00"),
     ...out
   };
-  if (!force && allDoneToday(result)) {
-    result.notifySkipped = true;
+  if (allDoneToday(result)) {
     result.daydone = true;
     if (env.KV) await env.KV.put("daydone:" + bjDateKey(Date.now()), "1").catch(() => null);
-  } else {
-    try {
-      const n = await notifyRun(env, result);
-      if (n && n.errors) result.notifyError = n.errors;
-      else if (n && n.skipped) result.notifySkipped = true;
-    } catch (err) {
-      result.notifyError = [String(err.message || err)];
-    }
+  }
+  // 2026-12-18 修复：以前「全部成功」会走 notifySkipped 分支直接不发通知，
+  // 导致 cron 正常日永远收不到签到汇总（只有出现失败账号或手动 force 才发）。
+  // 一天只跑一次的幂等已由上面的 daydone 短路保证，这里应当每次都发。
+  try {
+    const n = await notifyRun(env, result);
+    if (n && n.errors) result.notifyError = n.errors;
+    else if (n && n.skipped) result.notifySkipped = true;
+  } catch (err) {
+    result.notifyError = [String(err.message || err)];
   }
   await recordNotifyStatus(env, result);
   return result;
@@ -5078,7 +5067,7 @@ async function notifyRun(env, result) {
 }
 __name(notifyRun, "notifyRun");
 __name2(notifyRun, "notifyRun");
-var BUILD = "3.0.12";
+var BUILD = "3.0.14";
 var PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -5734,10 +5723,9 @@ function banRateActive(a){
 }
 
 function tagWb(a){
-  var intl = a.region === 'intl';
-  var ok = intl ? '\u5DF2\u4FDD\u53F7' : '\u5DF2\u7B7E';
-  var idle = intl ? '\u4ECA\u65E5\u672A\u4FDD\u53F7' : '\u4ECA\u65E5\u672A\u7B7E';
-  var bad = intl ? '\u4FDD\u53F7\u5931\u8D25' : '\u7B7E\u5230\u5931\u8D25';
+  var ok = '\u5DF2\u7B7E';
+  var idle = '\u4ECA\u65E5\u672A\u7B7E';
+  var bad = '\u7B7E\u5230\u5931\u8D25';
   // 封禁必须排在最前面：被封禁的账号签到照样成功，但根本用不了
   if(a.banState==='banned') return '<span class="tag t-bad">\u5DF2\u5C01\u7981</span>';
   // \u9650\u6D41/\u989D\u5EA6\u8017\u5C3D\u4E5F\u5FC5\u987B\u5728\u300C\u5DF2\u7B7E\u300D\u4E4B\u524D\u5224\u6389\uFF1A\u7B7E\u5230\u6210\u529F\u4E0D\u4EE3\u8868\u8FD8\u80FD\u7528
@@ -5920,7 +5908,7 @@ function renderWb(d){
         // \u672C\u6B21\u83B7\u5F97\uFF1Aintl \u53EA\u4FDD\u53F7\u4E0D\u53D1\u79EF\u5206\uFF0C\u56FD\u5185\u53D6 lastCredit\uFF08\u5DF2\u7B7E\u4E5F\u4F1A\u56DE\u586B today_credit\uFF09\u3002
         // \u5FC5\u987B\u9501\u5728\u300C\u4ECA\u5929\u786E\u5B9E\u7B7E\u8FC7\u300D\uFF1A\u5426\u5219\u8DE8\u5929\u540E lastCredit \u8FD8\u662F\u6628\u5929\u7684\u503C\uFF0C
         // \u4F1A\u628A\u6628\u5929\u7684 +100 \u4F2A\u9020\u6210\u4ECA\u5929\u7684\u589E\u91CF\u3002
-        var cGain = (!a.signedToday || intl)
+        var cGain = !a.signedToday
           ? '\u2014'
           : (a.lastCredit == null ? '\u2014' : '+' + fmt(a.lastCredit));
         var c4 = intl
@@ -5935,14 +5923,14 @@ function renderWb(d){
           + '<td class="labcell" data-label="\u5907\u6CE8">' + labCellHtml('wb', a.id, a.label, rgn) + stampW + '</td>'
           + '<td class="st" data-label="\u72B6\u6001">' + tagWb(a)
             + (bh || (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '')) + '</td>'
-          + '<td class="num" data-label="' + (intl ? '\u4FDD\u53F7' : '\u8FDE\u7B7E') + '">' + c3 + '</td>'
+          + '<td class="num" data-label="\u8FDE\u7B7E">' + c3 + '</td>'
           + '<td class="num gain" data-label="\u672C\u6B21">' + cGain + '</td>'
           + '<td class="num" data-label="' + (intl ? '\u4F59\u989D' : '\u672C\u671F') + '">' + c4 + '</td>'
           + '<td class="time" data-label="\u4E0A\u6B21\u8FD0\u884C">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '\u2014') + '</td>'
           + '<td class="ops" data-label="\u64CD\u4F5C"><button data-del="wb|' + esc(a.id) + '">\u5220\u9664</button></td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
-    + '<div class="thint">\u70B9\u8D26\u53F7\u540D\u6216\u53F3\u8FB9\u7684\u94C5\u7B14\uFF0C\u53EF\u4EE5\u6539\u5907\u6CE8\uFF1B\u56FD\u9645\u7248\u6BCF\u5929\u53D1\u4E00\u53E5\u8BDD\u4FDD\u6D3B\uFF08\u6BCF\u65E5\u6D3B\u8DC3\u5956\u52B1\uFF09</div>';
+    + '<div class="thint">\u70B9\u8D26\u53F7\u540D\u6216\u53F3\u8FB9\u7684\u94C5\u7B14\uFF0C\u53EF\u4EE5\u6539\u5907\u6CE8\uFF1B\u56FD\u9645\u7248\u6BCF\u5929\u7B7E\u5230 +25 \u79EF\u5206\uFF0C\u5E76\u53D1\u4E00\u53E5\u8BDD\u4FDD\u53F7</div>';
   bindDel();
 }
 
@@ -6045,7 +6033,7 @@ function renderStat(){
   var gain = 0, hasGain = false;
   all.forEach(function(a){
     var st = a.signedToday === true || (state.today && a.lastOkDate === state.today);
-    if(!st || a.region === 'intl') return;
+    if(!st) return;
     if(typeof a.lastCredit !== 'number') return;
     gain += a.lastCredit; hasGain = true;
   });
