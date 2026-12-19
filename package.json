@@ -1,0 +1,33 @@
+{
+  "name": "workbuddy-checkin",
+  "version": "3.0.10",
+  "private": true,
+  "type": "module",
+  "description": "Trae + WorkBuddy 每日签到（Cloudflare Worker + KV + Cron）",
+  "main": "worker.js",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "cloudflare": {
+    "bindings": {
+      "KV": {
+        "description": "唯一存储：账号、登录态、签到历史、通知配置都在这个 KV 里。部署时自动创建，无需手动操作。"
+      },
+      "SELF_ORIGIN": {
+        "description": "（必需）自己的真实域名，例如 https://work.king1337.xyz。Cron 触发时主机名是伪域名，逐账号分派要用它拼自调用地址。"
+      },
+      "SELF": {
+        "description": "（必需）service 类型的 Service Binding，指向自己。Cloudflare 禁止 Worker 用 fetch 打自己同 zone 的域名（错误 1042），自调用只能走它。缺了它账号一多就会撞 subrequest 上限。"
+      },
+      "ADMIN_TOKEN": {
+        "description": "控制台登录密码 + 管理接口鉴权，自行设置，建议 16 位以上。"
+      },
+      "MASTER_KEY": {
+        "description": "加密所有账号令牌的密钥：浏览器控制台运行 `btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))` 生成 44 字符 base64。丢失 = 全部重新扫码。"
+      },
+      "GH_PAT": {
+        "description": "（可选）GitHub Personal Access Token，用于触发 king78big/workbuddy-daily-actions 的 Actions workflow 双保险通道。"
+      }
+    }
+  }
+}

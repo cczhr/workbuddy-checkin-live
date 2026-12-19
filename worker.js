@@ -5377,7 +5377,7 @@ var PAGE = `<!DOCTYPE html>
   .bal-scroll::-webkit-scrollbar-track{background:transparent}
   .bal-item{border-bottom:1px solid var(--line)}
   .bal-item:last-child{border-bottom:0}
-  .bal-row{display:grid;grid-template-columns:66px minmax(0,1fr) 104px 76px;gap:9px;align-items:center;
+  .bal-row{display:grid;grid-template-columns:66px minmax(0,1fr) 104px 64px;gap:9px;align-items:center;
            padding:10px 4px;font-size:13px;cursor:pointer;border-radius:8px}
   .bal-row:hover{background:var(--surface-2)}
   .bal-pf{font-family:var(--mono);font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:.1em;
@@ -5436,7 +5436,7 @@ var PAGE = `<!DOCTYPE html>
     .exp-head .eh-v{font-size:15px}
   }
   @media (max-width:600px){
-    .bal-row{grid-template-columns:46px minmax(0,1fr) 72px 66px;gap:5px;font-size:12px}
+    .bal-row{grid-template-columns:46px minmax(0,1fr) 72px 54px;gap:5px;font-size:12px}
     .bal-rt{font-size:13.5px}
   }
   .trend-grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fill,minmax(240px,1fr))}
@@ -5466,6 +5466,33 @@ var PAGE = `<!DOCTYPE html>
   .tcell .tacct{display:flex;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--dim)}
   .tcell .tacct b{color:var(--txt);font-family:var(--mono);font-variant-numeric:tabular-nums;font-weight:600}
 
+  /* GitHub 更新横幅：固定在视口最顶端，body 让出高度，sticky 的 topbar 跟着下移 */
+  .upd{position:fixed;top:0;left:0;right:0;z-index:60;display:flex;align-items:center;gap:12px;
+       padding:10px 18px;background:linear-gradient(90deg,rgba(13,138,97,.97),rgba(56,110,220,.95));
+       color:#fff;font-size:13px;line-height:1.4;box-shadow:0 10px 26px -14px rgba(15,23,42,.6)}
+  .upd .upd-ic{width:22px;height:22px;border-radius:50%;background:rgba(255,255,255,.22);
+       display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;flex:none}
+  .upd .upd-tx{min-width:0}
+  .upd .upd-tx b{font-weight:700}
+  .upd .upd-meta{margin-left:8px;opacity:.9;font-family:var(--mono);font-size:12px;
+       white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:inline-block;max-width:52vw;vertical-align:bottom}
+  .upd .upd-sp{flex:1}
+  .upd .upd-pull{background:#fff;color:#0d8a61;border:0;padding:7px 15px;border-radius:9px;
+       font-weight:700;font-size:13px;cursor:pointer;white-space:nowrap}
+  .upd .upd-pull:disabled{opacity:.65;cursor:default}
+  .upd .upd-a{color:#fff;text-decoration:underline;opacity:.92;white-space:nowrap}
+  .upd .upd-x{background:transparent;border:0;color:#fff;font-size:20px;line-height:1;
+       cursor:pointer;opacity:.75;padding:0 2px}
+  .upd .upd-x:hover{opacity:1}
+  body.has-upd{padding-top:50px}
+  body.has-upd .topbar{top:50px}
+  @media (max-width:720px){
+    .upd{flex-wrap:wrap;gap:8px;padding:9px 12px}
+    .upd .upd-meta{max-width:100%;display:block;margin:2px 0 0}
+    .upd .upd-sp{display:none}
+    body.has-upd{padding-top:96px}
+    body.has-upd .topbar{top:96px}
+  }
 
 </style>
 </head>
@@ -5493,6 +5520,17 @@ var PAGE = `<!DOCTYPE html>
   </div>
 
   <div id="mainView" hidden>
+    <div class="upd" id="updBar" hidden>
+      <span class="upd-ic">↑</span>
+      <div class="upd-tx">
+        <b>GitHub 上有新版本</b>
+        <span class="upd-meta" id="updMeta"></span>
+      </div>
+      <span class="upd-sp"></span>
+      <button class="upd-pull" id="updPull">一键更新</button>
+      <a class="upd-a" id="updLink" href="https://github.com/king78big/workbuddy-checkin-live" target="_blank" rel="noopener noreferrer">看改动</a>
+      <button class="upd-x" id="updClose" title="本次先不看">&times;</button>
+    </div>
     <header class="topbar">
       <div class="brand">
         <span class="mark"><svg viewBox="0 0 24 24"><path d="M4.5 12.6l4.6 4.6L19.5 6.8"/></svg></span>
@@ -5824,6 +5862,7 @@ function login(password){
         $('#loginView').hidden = true;
         $('#mainView').hidden = false;
         loadAll();
+        checkUpdate(true);
       });
     })
     .catch(function(e){ setLoginErr(e.message || e); })
@@ -6070,6 +6109,74 @@ function load(p){
 
 function loadAll(){
   return Promise.all([load('trae'), load('wb')]);
+}
+
+/* ---------------- GitHub 更新巡查 / 一键更新 ---------------- */
+
+var UPD_HIDE_KEY = 'upd:hide';
+
+// 拉一次远端状态。失败静默：横幅是附加信息，不能因为它让控制台报错。
+function checkUpdate(silent){
+  return api('/api/update/check')
+    .then(function(d){ renderUpdate(d); return d; })
+    .catch(function(e){ if(!silent) console.warn('update check failed', e); return null; });
+}
+
+function renderUpdate(d){
+  var bar = $('#updBar');
+  if(!bar) return;
+  state.upd = d || null;
+  if(!d || !d.hasUpdate){
+    bar.hidden = true;
+    document.body.classList.remove('has-upd');
+    return;
+  }
+  // 用户点过「本次先不看」就按 blob 记一次，代码再变会重新提示
+  var hiddenKey = localStorage.getItem(UPD_HIDE_KEY) || '';
+  if(hiddenKey && hiddenKey === String(d.remoteBlob || '')){
+    bar.hidden = true;
+    document.body.classList.remove('has-upd');
+    return;
+  }
+  var meta = [];
+  if(d.remoteDate){
+    var t = new Date(d.remoteDate);
+    if(!isNaN(t.getTime())){
+      var p2 = function(n){ return (n<10?'0':'')+n; };
+      meta.push(t.getFullYear() + '-' + p2(t.getMonth()+1) + '-' + p2(t.getDate()) + ' ' + p2(t.getHours()) + ':' + p2(t.getMinutes()));
+    }
+  }
+  if(d.remoteMsg) meta.push(d.remoteMsg);
+  $('#updMeta').textContent = meta.join(' \xB7 ');
+  if(d.remoteUrl) $('#updLink').href = d.remoteUrl;
+  bar.hidden = false;
+  document.body.classList.add('has-upd');
+}
+
+function bindUpdateUI(){
+  var pull = $('#updPull'), close = $('#updClose');
+  if(close) close.addEventListener('click', function(){
+    var d = state.upd || {};
+    localStorage.setItem(UPD_HIDE_KEY, String(d.remoteBlob || '1'));
+    renderUpdate(null);
+  });
+  if(!pull) return;
+  pull.addEventListener('click', function(){
+    var old = pull.textContent;
+    pull.disabled = true;
+    pull.textContent = '\u66F4\u65B0\u4E2D\u2026';
+    api('/api/update/pull', { method:'POST', body:'{}' })
+      .then(function(d){
+        if(!d || !d.ok) throw new Error((d && d.error) || '\u66F4\u65B0\u5931\u8D25');
+        pull.textContent = '\u5DF2\u66F4\u65B0\uFF0C\u5237\u65B0\u4E2D\u2026';
+        setTimeout(function(){ location.reload(); }, 900);
+      })
+      .catch(function(e){
+        pull.disabled = false;
+        pull.textContent = old;
+        alert('\u4E00\u952E\u66F4\u65B0\u5931\u8D25\uFF1A' + (e && e.message || e) + '\\n\u53EF\u4EE5\u5230 GitHub \u4ED3\u5E93\u624B\u52A8\u62C9\u53D6\u6700\u65B0 worker.js \u540E\u91CD\u65B0\u90E8\u7F72\u3002');
+      });
+  });
 }
 
 function runOne(p){
@@ -7343,6 +7450,7 @@ setInterval(function(){
 
 var saved = localStorage.getItem(PWD_KEY);
 if(saved) login(saved);
+bindUpdateUI();
 <\/script>
 
   <!-- \u5BFC\u51FA\u8D26\u53F7 -->
@@ -7632,6 +7740,19 @@ var worker_default = {
         }
         return json(bal);
       }
+      if (path === "/api/update/check" && method === "GET") {
+        const auth = requireAdmin(request, env);
+        if (!auth.ok) return auth.res;
+        const force = url.searchParams.get("force") === "1";
+        const r = await checkUpdate(env, force);
+        return json(r);
+      }
+      if (path === "/api/update/pull" && method === "POST") {
+        const auth = requireAdmin(request, env);
+        if (!auth.ok) return auth.res;
+        const r = await pullUpdate(env);
+        return json(r, r.ok ? 200 : 500);
+      }
       if (path === "/api/history" && method === "GET") {
         const auth = requireAdmin(request, env);
         if (!auth.ok) return auth.res;
@@ -7793,6 +7914,220 @@ async function dispatchGithub(env) {
 __name(dispatchGithub, "dispatchGithub");
 __name2(dispatchGithub, "dispatchGithub");
 
+/* ==================== GitHub 版本巡查 / 一键更新 ====================
+ * 更新源是项目自己的代码仓库（worker.js 在根目录），不是签到 Actions 仓库。
+ * 判断「有没有更新」不能只比 BUILD 字符串——版本号常常忘了改。
+ * 用 worker.js 的 git blob sha 比：GitHub contents API 返回的 sha 就是 blob sha，
+ * 本地部署时算出同一个值写进 KV。只有 worker.js 这个文件真的变了才提示，
+ * 仓库里改 README 或别的文件不会误报。
+ */
+var UPDATE_REPO_FALLBACK = "king78big/workbuddy-checkin-live";
+var UPDATE_BRANCH_FALLBACK = "main";
+var UPDATE_CACHE_MS = 6e5;
+var UPD_DEPLOYED_KEY = "upd:deployed";
+
+function updRepo(env) {
+  return String((env && env.UPDATE_REPO) || UPDATE_REPO_FALLBACK).trim();
+}
+function updBranch(env) {
+  return String((env && env.UPDATE_BRANCH) || UPDATE_BRANCH_FALLBACK).trim();
+}
+__name(updRepo, "updRepo");
+__name(updBranch, "updBranch");
+
+// git 的 blob 哈希 = sha1("blob <字节数>\0" + 内容)。GitHub contents API 的 sha 正是它。
+async function gitBlobSha(text) {
+  const enc = new TextEncoder();
+  const body = enc.encode(text);
+  const head = enc.encode("blob " + body.length + "\0");
+  const buf = new Uint8Array(head.length + body.length);
+  buf.set(head, 0);
+  buf.set(body, head.length);
+  const d = await crypto.subtle.digest("SHA-1", buf);
+  return Array.from(new Uint8Array(d)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+__name(gitBlobSha, "gitBlobSha");
+__name2(gitBlobSha, "gitBlobSha");
+
+async function ghJson(url, env, timeout = 12e3) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  try {
+    const headers = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "workbuddy-checkin-worker"
+    };
+    // 公开仓库不强制要 token；带上 token 只是把限额从 60/小时 提到 5000/小时
+    if (env && env.GH_PAT) headers.Authorization = `Bearer ${env.GH_PAT}`;
+    const res = await fetch(url, { headers, signal: ctrl.signal });
+    const text = await res.text();
+    let json3 = null;
+    try {
+      json3 = JSON.parse(text);
+    } catch {
+    }
+    return { status: res.status, json: json3, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+__name(ghJson, "ghJson");
+__name2(ghJson, "ghJson");
+
+// 远端 worker.js 的 blob sha + 最近一次提交信息（提交信息只用来给横幅配一句说明）
+async function remoteFile(env) {
+  const repo = updRepo(env);
+  const branch = updBranch(env);
+  const f = await ghJson(`https://api.github.com/repos/${repo}/contents/worker.js?ref=${encodeURIComponent(branch)}`, env);
+  if (f.status !== 200 || !f.json || !f.json.sha) {
+    return { err: "contents HTTP " + f.status + " " + String(f.text || "").slice(0, 120) };
+  }
+  const out = {
+    blob: String(f.json.sha),
+    size: Number(f.json.size) || 0,
+    date: "",
+    msg: "",
+    url: String(f.json.html_url || "")
+  };
+  const cm = await ghJson(`https://api.github.com/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&path=worker.js&per_page=1`, env);
+  if (cm.status === 200 && Array.isArray(cm.json) && cm.json.length) {
+    const head = cm.json[0];
+    out.date = String(head.commit?.author?.date || "");
+    out.msg = String((head.commit?.message || "").split("\n")[0]).slice(0, 140);
+    if (head.html_url) out.url = String(head.html_url);
+  }
+  return out;
+}
+__name(remoteFile, "remoteFile");
+__name2(remoteFile, "remoteFile");
+
+async function deployedBlob(env) {
+  if (env.KV) {
+    try {
+      const raw = await env.KV.get(UPD_DEPLOYED_KEY);
+      if (raw) {
+        const j = JSON.parse(raw);
+        if (j && j.blob) return String(j.blob);
+      }
+    } catch {
+    }
+  }
+  return "";
+}
+__name(deployedBlob, "deployedBlob");
+__name2(deployedBlob, "deployedBlob");
+
+// 查远端 worker.js 的 blob sha，和「线上这份代码的 blob sha」比。
+// 结果写 KV 缓存，避免每次打开页面都打 GitHub。
+async function checkUpdate(env, force) {
+  const repo = updRepo(env);
+  const branch = updBranch(env);
+  const cacheKey = "upd:check:" + repo + "@" + branch;
+  if (env.KV && !force) {
+    try {
+      const raw = await env.KV.get(cacheKey);
+      if (raw) {
+        const c = JSON.parse(raw);
+        if (c && c.at && Date.now() - c.at < UPDATE_CACHE_MS) return c;
+      }
+    } catch {
+    }
+  }
+  const out = {
+    at: Date.now(),
+    repo,
+    branch,
+    localVersion: BUILD,
+    localBlob: await deployedBlob(env),
+    remoteBlob: "",
+    remoteSize: 0,
+    remoteDate: "",
+    remoteMsg: "",
+    remoteUrl: "",
+    hasUpdate: false,
+    reason: "",
+    err: null
+  };
+  try {
+    const rf = await remoteFile(env);
+    if (rf.err) {
+      out.err = rf.err;
+      return out;
+    }
+    out.remoteBlob = rf.blob;
+    out.remoteSize = rf.size;
+    out.remoteDate = rf.date;
+    out.remoteMsg = rf.msg;
+    out.remoteUrl = rf.url;
+    if (out.localBlob) {
+      out.hasUpdate = out.localBlob !== rf.blob;
+      out.reason = out.hasUpdate ? "GitHub 上的 worker.js 与线上不同" : "已是最新";
+    } else {
+      // 没有部署记录：退化成「远端 BUILD 与本地不同就算有更新」
+      const rawUrl = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/worker.js`;
+      const r = await fetch(rawUrl, { headers: { "User-Agent": "workbuddy-checkin-worker" } });
+      const txt = await r.text();
+      const m = txt.match(/var BUILD = "([^"]+)"/);
+      out.remoteVersion = m ? m[1] : "";
+      out.hasUpdate = !!out.remoteVersion && out.remoteVersion !== BUILD;
+      out.reason = out.hasUpdate ? `BUILD ${BUILD} → ${out.remoteVersion}` : "已是最新";
+    }
+  } catch (e) {
+    out.err = String((e && e.message) || e).slice(0, 200);
+  }
+  if (env.KV) env.KV.put(cacheKey, JSON.stringify(out)).catch(() => null);
+  return out;
+}
+__name(checkUpdate, "checkUpdate");
+__name2(checkUpdate, "checkUpdate");
+
+// 一键更新：Worker 运行时不能改自己的代码，唯一可靠的自更新路径是
+// 「从 GitHub 拉最新 worker.js → 用 Cloudflare API 覆盖自己」。
+// 走 /content 端点：只换代码，线上全部绑定原样保留（实测 18 个绑定一个不少）。
+// 需要 CF_API_TOKEN（Workers 脚本:编辑）+ CF_ACCOUNT_ID。
+async function pullUpdate(env) {
+  const repo = updRepo(env);
+  const branch = updBranch(env);
+  const token = String(env.CF_API_TOKEN || "");
+  const account = String(env.CF_ACCOUNT_ID || "");
+  const script = String(env.CF_SCRIPT_NAME || "workbuddy-checkin");
+  if (!token || !account) {
+    return { ok: false, error: "缺少 CF_API_TOKEN / CF_ACCOUNT_ID 绑定，无法自更新" };
+  }
+  const rf = await remoteFile(env);
+  if (rf.err) return { ok: false, error: "查 GitHub 失败：" + rf.err };
+  const rawUrl = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/worker.js`;
+  const r = await fetch(rawUrl, { headers: { "User-Agent": "workbuddy-checkin-worker" } });
+  if (r.status !== 200) {
+    return { ok: false, error: "拉取 worker.js 失败 HTTP " + r.status };
+  }
+  const code = await r.text();
+  if (!code || code.length < 10000 || !/var BUILD = "/.test(code)) {
+    return { ok: false, error: "拉到的内容不像 worker.js（" + code.length + " 字节）" };
+  }
+  const blob = await gitBlobSha(code);
+  const api = "https://api.cloudflare.com/client/v4";
+  const fd = new FormData();
+  fd.set("metadata", new Blob([JSON.stringify({ main_module: "worker.js" })], { type: "application/json" }), "metadata.json");
+  fd.set("worker.js", new Blob([code], { type: "application/javascript+module" }), "worker.js");
+  const put = await fetch(`${api}/accounts/${account}/workers/scripts/${script}/content`, {
+    method: "PUT",
+    headers: { Authorization: "Bearer " + token },
+    body: fd
+  });
+  const pt = await put.text();
+  if (put.status !== 200) {
+    return { ok: false, error: "部署失败 HTTP " + put.status + " " + pt.slice(0, 200) };
+  }
+  const nb = /var BUILD = "([^"]+)"/.exec(code);
+  if (env.KV) {
+    await env.KV.put(UPD_DEPLOYED_KEY, JSON.stringify({ blob, at: Date.now(), by: "one-click" })).catch(() => null);
+    await env.KV.delete("upd:check:" + repo + "@" + branch).catch(() => null);
+  }
+  return { ok: true, version: nb ? nb[1] : "", blob, bytes: code.length, at: Date.now() };
+}
+__name(pullUpdate, "pullUpdate");
+__name2(pullUpdate, "pullUpdate");
 var index_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
