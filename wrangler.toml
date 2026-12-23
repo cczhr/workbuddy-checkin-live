@@ -1,4 +1,4 @@
-name = "workbuddy-checkin"
+name = "workbuddy-checkin-live"
 main = "worker.js"
 compatibility_date = "2026-11-20"
 workers_dev = true
@@ -26,7 +26,7 @@ SELF_ORIGIN = "https://work.king1337.xyz"
 # （错误 1042 Worker tried to fetch from another Worker on the same zone）
 [[services]]
 binding = "SELF"
-service = "workbuddy-checkin"
+service = "workbuddy-checkin-live"
 
 [triggers]
 crons = ["10 0 * * *"]
