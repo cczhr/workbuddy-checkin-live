@@ -14,6 +14,8 @@ no_bundle = true
 # 手动 CLI 部署：先 `wrangler kv namespace create KV`，把返回的 id 填到下面。
 [[kv_namespaces]]
 binding = "KV"
+id = "4056a135447746deae653d16aadb5da0"
+
 
 [vars]
 GH_REF = "main"
