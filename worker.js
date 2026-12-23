@@ -4747,6 +4747,17 @@ function envNotifyDefaults(env) {
       sandbox: /^(1|true|yes)$/i.test(s("QQ_SANDBOX"))
     };
   }
+  if (s("PUSHPLUS_TOKEN")) {
+    cfg.pushplus = {
+      enabled: true,
+      token: s("PUSHPLUS_TOKEN"),
+      title: s("PUSHPLUS_TITLE") || "\u7B7E\u5230\u5B8C\u6210",
+      template: s("PUSHPLUS_TEMPLATE") || "txt",
+      topic: s("PUSHPLUS_TOPIC"),
+      channel: s("PUSHPLUS_CHANNEL"),
+      option: s("PUSHPLUS_OPTION")
+    };
+  }
   return cfg;
 }
 __name(envNotifyDefaults, "envNotifyDefaults");
@@ -4832,6 +4843,17 @@ async function notifyChannels(env) {
       sandbox: !!q.sandbox
     };
   }
+  const p = cfg.pushplus || {};
+  if (p.enabled !== false && str(p.token)) {
+    ch.pushplus = {
+      token: str(p.token),
+      title: str(p.title) || "\u7B7E\u5230\u5B8C\u6210",
+      template: str(p.template) || "txt",
+      topic: str(p.topic),
+      channel: str(p.channel),
+      option: str(p.option)
+    };
+  }
   return ch;
 }
 __name(notifyChannels, "notifyChannels");
@@ -4841,6 +4863,7 @@ async function notifyConfigForUi(env) {
   const mask = /* @__PURE__ */ __name2((v) => v ? "\u5DF2\u914D\u7F6E \xB7" + String(v).slice(-4) : "", "mask");
   const t = cfg.telegram || {};
   const q = cfg.qq || {};
+  const p = cfg.pushplus || {};
   return {
     // 鏄庢枃瀛楁锛氳繖涓帴鍙ｈ admin token 鎵嶈兘璋冿紝鏂逛究鐢ㄦ埛涓嬫鎵撳紑鏍稿/淇敼
     telegram: { enabled: t.enabled !== false, token: mask(t.token), chatId: t.chatId || "", tokenSet: !!t.token },
@@ -4851,6 +4874,16 @@ async function notifyConfigForUi(env) {
       secretSet: !!q.secret,
       openid: q.openid || "",
       sandbox: !!q.sandbox
+    },
+    pushplus: {
+      enabled: p.enabled !== false,
+      token: mask(p.token),
+      tokenSet: !!p.token,
+      title: p.title || "",
+      template: p.template || "txt",
+      topic: p.topic || "",
+      channel: p.channel || "",
+      option: p.option || ""
     },
     fromEnv: !await kvFor(env, "notify:").get(NOTIFY_KEY)
   };
@@ -4922,6 +4955,30 @@ async function sendQQ(cfg, text) {
 }
 __name(sendQQ, "sendQQ");
 __name2(sendQQ, "sendQQ");
+var PUSHPLUS_TEMPLATES = ["txt", "html", "json", "markdown"];
+async function sendPushPlus(cfg, text) {
+  const body = {
+    token: cfg.token,
+    title: cfg.title || "\u7B7E\u5230\u5B8C\u6210",
+    content: text,
+    template: PUSHPLUS_TEMPLATES.includes(cfg.template) ? cfg.template : "txt"
+  };
+  if (cfg.topic) body.topic = cfg.topic;
+  if (cfg.channel) body.channel = cfg.channel;
+  if (cfg.option) body.option = cfg.option;
+  const r = await notifyFetch("https://www.pushplus.plus/send", {
+    headers: { "content-type": "application/json" },
+    body
+  });
+  const code = Number(r.json.code);
+  if (r.status >= 400 || code !== 200) {
+    const detail = r.json.data || r.json.msg || r.text.slice(0, 140);
+    const reason = typeof detail === "string" ? detail : JSON.stringify(detail);
+    throw new Error("pushplus \u53D1\u9001\u5931\u8D25" + (r.status >= 400 ? " HTTP " + r.status : "") + "\uFF1A" + reason);
+  }
+}
+__name(sendPushPlus, "sendPushPlus");
+__name2(sendPushPlus, "sendPushPlus");
 var PLATFORM_LABEL = { trae: "Trae", wb: "WorkBuddy" };
 // Credits expiry reminder: packs with days-left <= EXPIRY_WARN_DAYS get listed
 var EXPIRY_WARN_DAYS = 15;
@@ -5055,13 +5112,14 @@ __name(formatReport, "formatReport");
 __name2(formatReport, "formatReport");
 async function notifyRun(env, result) {
   const ch = await notifyChannels(env);
-  if (!ch.telegram && !ch.qq) return { skipped: true };
+  if (!ch.telegram && !ch.qq && !ch.pushplus) return { skipped: true };
   let bal = null;
   try { bal = await balancesOf(env); } catch (e) { bal = null; }
   const text = formatReport(result, bal);
   const jobs = [];
   if (ch.telegram) jobs.push(sendTelegram(ch.telegram, text).then(() => null, (e) => "Telegram\uFF1A" + (e.message || e)));
   if (ch.qq) jobs.push(sendQQ(ch.qq, text).then(() => null, (e) => "QQ\uFF1A" + (e.message || e)));
+  if (ch.pushplus) jobs.push(sendPushPlus(ch.pushplus, text).then(() => null, (e) => "pushplus\uFF1A" + (e.message || e)));
   const errors = (await Promise.all(jobs)).filter(Boolean);
   return errors.length ? { errors } : { ok: true, channels: Object.keys(ch) };
 }
@@ -7273,6 +7331,15 @@ function nvOpen(){
     $('#qqSecret').value = qq.secret || '';
     $('#qqSecret').placeholder = 'AppSecret';
 
+    var pp = c.pushplus || {};
+    $('#ppOn').checked = pp.enabled !== false;
+    $('#ppToken').value = pp.token || '';
+    $('#ppTemplate').value = pp.template || 'txt';
+    $('#ppTitle').value = pp.title || '';
+    $('#ppTopic').value = pp.topic || '';
+    $('#ppChannel').value = pp.channel || '';
+    $('#ppOption').value = pp.option || '';
+
     if(c.fromEnv){ $('#nvMsg').textContent = '\u5F53\u524D\u8BFB\u7684\u662F\u73AF\u5883\u53D8\u91CF\uFF0C\u4FDD\u5B58\u540E\u4F1A\u6539\u5B58\u5230 KV\u3002'; }
   }).catch(function(e){
     $('#nvMsg').textContent = String(e.message || e);
@@ -7293,6 +7360,15 @@ function nvPayload(){
       appId: $('#qqAppId').value.trim(),
       secret: unmask($('#qqSecret').value),
       openid: $('#qqOpenid').value.trim(),
+    },
+    pushplus: {
+      enabled: $('#ppOn').checked,
+      token: unmask($('#ppToken').value),
+      template: $('#ppTemplate').value || 'txt',
+      title: $('#ppTitle').value.trim(),
+      topic: $('#ppTopic').value.trim(),
+      channel: $('#ppChannel').value.trim(),
+      option: $('#ppOption').value.trim(),
     },
   };
 }
@@ -7410,6 +7486,22 @@ if(saved) login(saved);
           <p class="nv-tip" id="qqHelperNote">\u4E24\u6761<b>\u5206\u5F00\u6267\u884C</b>\uFF08PowerShell 5 \u4E0D\u8BA4 &amp;&amp;\uFF09\u3002\u7B2C\u4E8C\u6761\u91CC\u7684 AppID / AppSecret \u6362\u6210\u4E0A\u9762\u586B\u7684\u503C\uFF1B\u8DD1\u8D77\u6765\u540E 60 \u79D2\u5185\u7ED9\u673A\u5668\u4EBA\u53D1\u6761\u79C1\u804A\uFF0C\u7EC8\u7AEF\u4F1A\u6253\u5370 <code>user_openid</code>\u3002</p>
 
           <p class="nv-tip nv-warn">\u5B98\u65B9\u5BF9\u300C\u4E3B\u52A8\u6D88\u606F\u300D\u6709\u9891\u6B21\u9650\u5236\uFF0C\u8D85\u4E86\u4F1A\u8FD4\u56DE\u9519\u8BEF\u7801\u3002QQ \u7528\u6237\u9700\u8981\u5728 QQ \u5BA2\u6237\u7AEF\u673A\u5668\u4EBA\u8BBE\u7F6E\u91CC\u6253\u5F00\u300C\u5141\u8BB8\u4E3B\u52A8\u53D1\u9001\u6D88\u606F\u300D\u3002</p>
+        </section>
+
+        <section class="nv-sec">
+          <label class="nv-h"><input type="checkbox" id="ppOn"> pushplus \u63A8\u9001\u52A0</label>
+          <div class="nv-row"><span>Token</span><input id="ppToken" placeholder="pushplus.plus \u4E2A\u4EBA\u4E2D\u5FC3\u590D\u5236 token" autocomplete="off"></div>
+          <div class="nv-row"><span>\u6A21\u677F</span><select id="ppTemplate">
+            <option value="txt">\u7EAF\u6587\u672C txt\uFF08\u63A8\u8350\uFF09</option>
+            <option value="html">HTML</option>
+            <option value="markdown">Markdown</option>
+            <option value="json">JSON</option>
+          </select></div>
+          <div class="nv-row"><span>\u6807\u9898</span><input id="ppTitle" placeholder="\u53EF\u9009\uFF0C\u9ED8\u8BA4\uFF1A\u7B7E\u5230\u5B8C\u6210" autocomplete="off"></div>
+          <div class="nv-row"><span>\u7FA4\u7EC4\u7801</span><input id="ppTopic" placeholder="\u53EF\u9009\uFF0C\u4E0D\u586B\u4EC5\u63A8\u9001\u7ED9\u81EA\u5DF1" autocomplete="off"></div>
+          <div class="nv-row"><span>\u6E20\u9053</span><input id="ppChannel" placeholder="\u53EF\u9009\uFF0C\u9ED8\u8BA4 wechat\uFF0C\u5982 mail / webhook" autocomplete="off"></div>
+          <div class="nv-row"><span>\u6E20\u9053\u7801</span><input id="ppOption" placeholder="\u53EF\u9009\uFF0Cwebhook / mail / cp \u7B49\u6E20\u9053\u7F16\u7801" autocomplete="off"></div>
+          <p class="nv-tip">\u5230 <a href="https://www.pushplus.plus/" target="_blank" rel="noopener">pushplus.plus</a> \u5FAE\u4FE1\u626B\u7801\u767B\u5F55\uFF0C\u5728\u300C\u4E2A\u4EBA\u4E2D\u5FC3\u300D\u590D\u5236 token \u586B\u4E0A\u9762\u5373\u53EF\uFF1B\u4E09\u79CD\u901A\u77E5\u6E20\u9053\u53EF\u540C\u65F6\u5F00\u542F\u3002\u7FA4\u7EC4\u7801 / \u6E20\u9053 / \u6E20\u9053\u7801\u6309 pushplus \u6587\u6863\u9009\u586B\u3002</p>
         </section>
 
       </div>
@@ -7687,6 +7779,7 @@ var worker_default = {
         }, "pick");
         const tIn = body.telegram || {};
         const qIn = body.qq || {};
+        const pIn = body.pushplus || {};
         const cfg = {
           telegram: {
             enabled: tIn.enabled !== false,
@@ -7699,6 +7792,15 @@ var worker_default = {
             secret: pick(qIn, "secret", prev.qq),
             openid: String(qIn.openid ?? "").trim(),
             sandbox: !!qIn.sandbox
+          },
+          pushplus: {
+            enabled: pIn.enabled !== false,
+            token: pick(pIn, "token", prev.pushplus),
+            title: pick(pIn, "title", prev.pushplus),
+            template: pick(pIn, "template", prev.pushplus) || "txt",
+            topic: String(pIn.topic ?? "").trim(),
+            channel: String(pIn.channel ?? "").trim(),
+            option: String(pIn.option ?? "").trim()
           }
         };
         await saveNotifyConfig(env, cfg);
@@ -7710,7 +7812,7 @@ var worker_default = {
         if (!a.ok) return a.res;
         const ch = await notifyChannels(env);
         if (!Object.keys(ch).length) {
-          return json({ error: "\u8FD8\u6CA1\u6709\u914D\u7F6E\u901A\u77E5\u6E20\u9053\uFF1A\u5148\u5728\u9875\u9762\u91CC\u628A Telegram \u6216 QQ \u673A\u5668\u4EBA\u586B\u597D" }, 400);
+          return json({ error: "\u8FD8\u6CA1\u6709\u914D\u7F6E\u901A\u77E5\u6E20\u9053\uFF1A\u5148\u5728\u9875\u9762\u91CC\u628A Telegram\u3001QQ \u673A\u5668\u4EBA\u6216 pushplus \u586B\u597D" }, 400);
         }
         const demo = {
           at: new Date(Date.now() + 8 * 36e5).toISOString().replace("Z", " +08:00"),

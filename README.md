@@ -89,7 +89,7 @@ WorkBuddy和trae限流和账号封禁部分代码来自
 
 ![WorkBuddy 账号](docs/screenshots/04-accounts-wb.png)
 
-**通知设置**（Telegram / QQ 机器人，已保存的密钥回显为「已配置 ·尾4位」）：
+**通知设置**（Telegram / QQ 机器人 / pushplus 推送加，已保存的密钥回显为「已配置 ·尾4位」）：
 
 ![通知设置](docs/screenshots/05-notify.png)
 
@@ -102,7 +102,7 @@ WorkBuddy和trae限流和账号封禁部分代码来自
 3. **每账号剩余积分 + 到期时间**：直接查平台资源接口，显示「还有余额的包里最早过期的那一个」，点开行内明细可看全部积分包。WorkBuddy 的剩余积分按 `get-user-resource-summary` 返回的 `CycleRemainCapacity`（实时剩余）统计，国内版与国际版两个入口的账号统一展示。
 4. **到期提醒**：剩余不足 15 天的积分包标记为黄色，不足 3 天标红为紧急。
 5. **剩余积分趋势**：每轮签到后把当日数据写进 KV `hist:log:{trae|wb}`，滚动保留 120 天，前端读取最近 7 天，画剩余积分变化曲线并列出各账号当前余额。
-6. **通知结果可见**：每次通知结果写进 KV `notify:last`，页面右上角显示「通知 HH:MM 已发 / 失败」。
+6. **通知结果可见**：支持 Telegram / QQ 机器人 / pushplus 推送加三种渠道，可同时开启；每次通知结果写进 KV `notify:last`，页面右上角显示「通知 HH:MM 已发 / 失败」。
 7. **双保险 GitHub 通道**：Worker 每次定时跑完，还会触发另一个仓库的 GitHub Actions workflow（见下文 Secrets 说明）。
 
 ---
@@ -263,8 +263,9 @@ node tools/check-page.mjs
 | `MASTER_KEY` | ✅ | 唯一实际生效的加密密钥：32 字节随机值的 base64（44 字符，`=` 结尾），加密所有账号令牌。**丢失 = 全部重新扫码** |
 | `GH_PAT` | ✅（用于双通道） | GitHub Personal Access Token，触发另一个仓库的 Actions workflow |
 | `CRON_SECRET` | 可选 | `/cron` 独立鉴权密钥。**未配置时 `/cron` 直接返回 500，不再回退 `ADMIN_TOKEN`**；定时触发的 `scheduled` 不受影响 |
+| `PUSHPLUS_TOKEN` | 可选 | pushplus 推送加 token，用于预置通知渠道；更推荐在控制台右上角「通知」里填写 |
 
-这三个 Secret（`ADMIN_TOKEN` / `MASTER_KEY` / `GH_PAT`）连同 `KV` 绑定，与 `package.json` 的 `cloudflare.bindings`、`.dev.vars.example` 完全一致。
+`ADMIN_TOKEN` / `MASTER_KEY` / `GH_PAT` 连同 `KV` 绑定，与 `package.json` 的 `cloudflare.bindings` 一致；`.dev.vars.example` 还包含可选的 `PUSHPLUS_*` 变量。
 
 生成 `MASTER_KEY`（浏览器 F12 → Console）：
 
@@ -281,6 +282,11 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 | `GH_REF` | `main` | 触发 workflow 的分支 |
 | `GH_REPO` | `king78big/workbuddy-daily-actions` | 被触发的 GitHub 仓库 |
 | `GH_WORKFLOW` | `workbuddy.yml` | 被触发的 workflow 文件名 |
+| `PUSHPLUS_TITLE` | `签到完成` | pushplus 消息标题（可选） |
+| `PUSHPLUS_TEMPLATE` | `txt` | pushplus 模板：`txt` / `html` / `markdown` / `json` |
+| `PUSHPLUS_TOPIC` | 空 | pushplus 群组编码（可选，留空一对一推送给自己） |
+| `PUSHPLUS_CHANNEL` | 空 | pushplus 发送渠道（可选，留空默认 `wechat`） |
+| `PUSHPLUS_OPTION` | 空 | pushplus 渠道配置编码（可选） |
 
 Worker 的 `scheduled` 每次跑完签到后，会通过 `GH_PAT` 调用 GitHub Actions `dispatches` 接口触发 `king78big/workbuddy-daily-actions` 的 `workbuddy.yml`（`/trigger-github` 接口也可手动触发）。
 

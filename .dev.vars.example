@@ -10,3 +10,13 @@ MASTER_KEY=
 
 # （可选）GitHub PAT，触发 Actions workflow 双保险通道
 GH_PAT=
+
+# （可选）pushplus 推送加 token，也可在控制台「通知」里直接填写（推荐）
+# 在 https://www.pushplus.plus/ 微信扫码登录后，于「个人中心」复制 token
+PUSHPLUS_TOKEN=
+# 以下均为可选，留空即用默认值
+PUSHPLUS_TITLE=签到完成
+PUSHPLUS_TEMPLATE=txt
+PUSHPLUS_TOPIC=
+PUSHPLUS_CHANNEL=
+PUSHPLUS_OPTION=

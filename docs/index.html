@@ -1898,6 +1898,15 @@ function nvOpen(){
     $('#qqSecret').value = qq.secret || '';
     $('#qqSecret').placeholder = 'AppSecret';
 
+    var pp = c.pushplus || {};
+    $('#ppOn').checked = pp.enabled !== false;
+    $('#ppToken').value = pp.token || '';
+    $('#ppTemplate').value = pp.template || 'txt';
+    $('#ppTitle').value = pp.title || '';
+    $('#ppTopic').value = pp.topic || '';
+    $('#ppChannel').value = pp.channel || '';
+    $('#ppOption').value = pp.option || '';
+
     if(c.fromEnv){ $('#nvMsg').textContent = '当前读的是环境变量，保存后会改存到 KV。'; }
   }).catch(function(e){
     $('#nvMsg').textContent = String(e.message || e);
@@ -1918,6 +1927,15 @@ function nvPayload(){
       appId: $('#qqAppId').value.trim(),
       secret: unmask($('#qqSecret').value),
       openid: $('#qqOpenid').value.trim(),
+    },
+    pushplus: {
+      enabled: $('#ppOn').checked,
+      token: unmask($('#ppToken').value),
+      template: $('#ppTemplate').value || 'txt',
+      title: $('#ppTitle').value.trim(),
+      topic: $('#ppTopic').value.trim(),
+      channel: $('#ppChannel').value.trim(),
+      option: $('#ppOption').value.trim(),
     },
   };
 }
@@ -2035,6 +2053,22 @@ if(saved) login(saved);
           <p class="nv-tip" id="qqHelperNote">两条<b>分开执行</b>（PowerShell 5 不认 &amp;&amp;）。第二条里的 AppID / AppSecret 换成上面填的值；跑起来后 60 秒内给机器人发条私聊，终端会打印 <code>user_openid</code>。</p>
 
           <p class="nv-tip nv-warn">官方对「主动消息」有频次限制，超了会返回错误码。QQ 用户需要在 QQ 客户端机器人设置里打开「允许主动发送消息」。</p>
+        </section>
+
+        <section class="nv-sec">
+          <label class="nv-h"><input type="checkbox" id="ppOn"> pushplus 推送加</label>
+          <div class="nv-row"><span>Token</span><input id="ppToken" placeholder="pushplus.plus 个人中心复制 token" autocomplete="off"></div>
+          <div class="nv-row"><span>模板</span><select id="ppTemplate">
+            <option value="txt">纯文本 txt（推荐）</option>
+            <option value="html">HTML</option>
+            <option value="markdown">Markdown</option>
+            <option value="json">JSON</option>
+          </select></div>
+          <div class="nv-row"><span>标题</span><input id="ppTitle" placeholder="可选，默认：签到完成" autocomplete="off"></div>
+          <div class="nv-row"><span>群组码</span><input id="ppTopic" placeholder="可选，不填仅推送给自己" autocomplete="off"></div>
+          <div class="nv-row"><span>渠道</span><input id="ppChannel" placeholder="可选，默认 wechat，如 mail / webhook" autocomplete="off"></div>
+          <div class="nv-row"><span>渠道码</span><input id="ppOption" placeholder="可选，webhook / mail / cp 等渠道编码" autocomplete="off"></div>
+          <p class="nv-tip">到 <a href="https://www.pushplus.plus/" target="_blank" rel="noopener">pushplus.plus</a> 微信扫码登录，在「个人中心」复制 token 填上面即可；三种通知渠道可同时开启。群组码 / 渠道 / 渠道码按 pushplus 文档选填。</p>
         </section>
 
       </div>
@@ -2195,7 +2229,11 @@ if(saved) login(saved);
             packs:[ {name:'Pro 月度额度', left:430, days:200} ] }
         ]
       },
-      notify: { telegram:{ enabled:true, token:'', chatId:'' }, qq:{ enabled:false, appId:'', secret:'', openid:'' } },
+      notify: {
+        telegram:{ enabled:true, token:'', chatId:'' },
+        qq:{ enabled:false, appId:'', secret:'', openid:'' },
+        pushplus:{ enabled:false, token:'', template:'txt', title:'', topic:'', channel:'', option:'' }
+      },
       hist: null,
       lastNotify: { ts: Date.now(), ok: true, skipped: false }
     };
@@ -2412,17 +2450,26 @@ if(saved) login(saved);
 
   function notifyPayload(db){
     var n = db.notify || {};
-    var tg = n.telegram || {}, qq = n.qq || {};
+    var tg = n.telegram || {}, qq = n.qq || {}, pp = n.pushplus || {};
     return {
       telegram: { enabled: tg.enabled !== false, token: mask(tg.token), chatId: tg.chatId || '' },
       qq: { enabled: !!qq.enabled, appId: qq.appId || '', secret: mask(qq.secret), openid: qq.openid || '' },
+      pushplus: {
+        enabled: pp.enabled !== false,
+        token: mask(pp.token),
+        template: pp.template || 'txt',
+        title: pp.title || '',
+        topic: pp.topic || '',
+        channel: pp.channel || '',
+        option: pp.option || ''
+      },
       fromEnv: false
     };
   }
 
   function notifySave(db, body){
-    var cur = db.notify || { telegram:{}, qq:{} };
-    var tg = (body && body.telegram) || {}, qq = (body && body.qq) || {};
+    var cur = db.notify || { telegram:{}, qq:{}, pushplus:{} };
+    var tg = (body && body.telegram) || {}, qq = (body && body.qq) || {}, pp = (body && body.pushplus) || {};
     var keep = function(next, prev){ return (next == null || next === '') ? (prev || '') : next; };
     db.notify = {
       telegram: {
@@ -2435,12 +2482,22 @@ if(saved) login(saved);
         appId: (qq.appId != null ? qq.appId : (cur.qq || {}).appId) || '',
         secret: keep(qq.secret, (cur.qq || {}).secret),
         openid: (qq.openid != null ? qq.openid : (cur.qq || {}).openid) || ''
+      },
+      pushplus: {
+        enabled: pp.enabled !== false,
+        token: keep(pp.token, (cur.pushplus || {}).token),
+        template: (pp.template != null ? pp.template : (cur.pushplus || {}).template) || 'txt',
+        title: (pp.title != null ? pp.title : (cur.pushplus || {}).title) || '',
+        topic: (pp.topic != null ? pp.topic : (cur.pushplus || {}).topic) || '',
+        channel: (pp.channel != null ? pp.channel : (cur.pushplus || {}).channel) || '',
+        option: (pp.option != null ? pp.option : (cur.pushplus || {}).option) || ''
       }
     };
     save(db);
     var channels = [];
     if(db.notify.telegram.enabled && db.notify.telegram.token && db.notify.telegram.chatId) channels.push('Telegram');
     if(db.notify.qq.enabled && db.notify.qq.appId && db.notify.qq.secret && db.notify.qq.openid) channels.push('QQ 机器人');
+    if(db.notify.pushplus.enabled && db.notify.pushplus.token) channels.push('pushplus');
     return { ok: true, channels: channels };
   }
 
@@ -2467,7 +2524,11 @@ if(saved) login(saved);
       var b = runPlatform(db, 'wb');
       db.lastNotify = { ts: Date.now(), ok: true, skipped: false };
       save(db);
-      return { trae: a, wb: b, notify: { channels:['Telegram'], errors: [] } };
+      var active = [];
+      if(db.notify.telegram.enabled && db.notify.telegram.token && db.notify.telegram.chatId) active.push('Telegram');
+      if(db.notify.qq.enabled && db.notify.qq.appId && db.notify.qq.secret && db.notify.qq.openid) active.push('QQ 机器人');
+      if(db.notify.pushplus.enabled && db.notify.pushplus.token) active.push('pushplus');
+      return { trae: a, wb: b, notify: { channels: active, errors: [] } };
     }
 
     if(p === '/api/balance') return balance(db);

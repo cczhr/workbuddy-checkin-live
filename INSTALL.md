@@ -148,7 +148,7 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 
 ## 配置通知（可选但强烈建议）
 
-控制台右上角「通知」按钮，两种通道可同时开：
+控制台右上角「通知」按钮，三种通道可同时开：
 
 **Telegram**
 1. 找 [@BotFather](https://t.me/BotFather) 发 `/newbot`，拿到 Bot Token
@@ -157,9 +157,16 @@ btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
 **QQ 机器人**
 需要 AppID、Secret、openid（C2C 私聊）。
 
+**pushplus 推送加**（国内微信推送推荐）
+1. 打开 [pushplus.plus](https://www.pushplus.plus/)，微信扫码登录
+2. 在「个人中心」复制你的 token，填到「Token」一栏并勾选启用
+3. 模板默认 `txt`（纯文本，保留签到报告换行），也可选 `html` / `markdown` / `json`
+4. 标题、群组码、发送渠道、渠道码均可选，留空即一对一推送到微信（默认 `wechat` 渠道）
+5. 也可通过可选环境变量 `PUSHPLUS_TOKEN`（及 `PUSHPLUS_TITLE` / `PUSHPLUS_TEMPLATE` / `PUSHPLUS_TOPIC` / `PUSHPLUS_CHANNEL` / `PUSHPLUS_OPTION`）预置，控制台保存后改存到 KV
+
 填完点「测试」，收到就说明通了。配置用 `MASTER_KEY` 加密后存在 KV 的 `notify:config`，不落明文。
 
-> QQ 官方机器人有主动消息配额，配额用完那条推不出去。看重「每天必达」就让 Telegram 当主通道。
+> QQ 官方机器人有主动消息配额，配额用完那条推不出去。看重「每天必达」就让 Telegram 或 pushplus 当主通道。
 
 ---
 
